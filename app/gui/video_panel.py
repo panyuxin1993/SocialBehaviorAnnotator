@@ -63,6 +63,16 @@ def _subject_color(subject_id: str, subjects: list[str]) -> QColor:
     return QColor(ANIMAL_COLORS[idx % len(ANIMAL_COLORS)])
 
 
+_PRIMARY_BODYPART_PREFERENCE = ("center", "centroid", "body", "nose", "head", "kp0")
+
+
+def _primary_bodypart(parts: Dict[str, Tuple[float, float]]) -> str:
+    for name in _PRIMARY_BODYPART_PREFERENCE:
+        if name in parts:
+            return name
+    return sorted(parts.keys(), key=str.lower)[0]
+
+
 class VideoPanel(QWidget):
     frame_clicked = Signal(float, float)
 
@@ -71,9 +81,14 @@ class VideoPanel(QWidget):
         self.current_frame: np.ndarray | None = None
         self.current_frame_index = 0
         self.role_markers: Dict[str, Tuple[float, float]] = {}
-        self.tracking_markers: Dict[str, Tuple[float, float]] = {}
+        #: subject_id → bodypart → (pixel x, pixel y)
+        self.tracking_markers: Dict[str, Dict[str, Tuple[float, float]]] = {}
         self._tracking_subjects: list[str] = []
+        self._tracking_labels: Dict[str, str] = {}
+        self._tracking_colors: Dict[str, QColor] = {}
         self._show_tracking = True
+        self._mapping_mode = False
+        self._source_name = ""
 
         self.status_label = QLabel("datetime: -, unix: -, frame: -")
         self.tracking_toggle = QCheckBox("Show tracking")
@@ -81,9 +96,13 @@ class VideoPanel(QWidget):
         self.tracking_toggle.toggled.connect(self._on_tracking_toggled)
         self.tracking_status_label = QLabel("tracking: not loaded")
         self.tracking_status_label.setStyleSheet("color: palette(mid);")
+        self.mapping_mode_label = QLabel("")
+        self.mapping_mode_label.setStyleSheet("color: #b45309; font-weight: bold;")
+        self.mapping_mode_label.hide()
 
         status_row = QHBoxLayout()
         status_row.addWidget(self.status_label, stretch=1)
+        status_row.addWidget(self.mapping_mode_label)
         status_row.addWidget(self.tracking_toggle)
         status_row.addWidget(self.tracking_status_label)
 
@@ -99,25 +118,49 @@ class VideoPanel(QWidget):
         self._show_tracking = checked
         self._render()
 
+    def set_mapping_mode(self, enabled: bool) -> None:
+        self._mapping_mode = bool(enabled)
+        if self._mapping_mode:
+            self.mapping_mode_label.setText("MAP IDs: click a tracked object")
+            self.mapping_mode_label.show()
+        else:
+            self.mapping_mode_label.hide()
+            self.mapping_mode_label.clear()
+
     def set_tracking_overlay(
         self,
-        markers: Dict[str, Tuple[float, float]] | None,
+        markers: Dict[str, Dict[str, Tuple[float, float]]] | None,
         *,
         subjects: list[str] | None = None,
+        labels: Dict[str, str] | None = None,
+        colors: Dict[str, QColor] | None = None,
         loaded: bool = True,
         source_name: str = "",
         refresh: bool = True,
     ) -> None:
-        self.tracking_markers = dict(markers) if markers else {}
+        self.tracking_markers = {
+            sid: dict(parts) for sid, parts in (markers or {}).items() if parts
+        }
         if subjects is not None:
             self._tracking_subjects = list(subjects)
+        if labels is not None:
+            self._tracking_labels = dict(labels)
+        if colors is not None:
+            self._tracking_colors = dict(colors)
         if loaded and source_name:
+            self._source_name = source_name
             n = len(self._tracking_subjects)
-            self.tracking_status_label.setText(f"tracking: {source_name} ({n} subjects)")
+            n_kp = sum(len(parts) for parts in self.tracking_markers.values())
+            self.tracking_status_label.setText(
+                f"tracking: {source_name} ({n} subjects, {n_kp} keypoints)"
+            )
             self.tracking_toggle.setEnabled(True)
         elif not loaded:
             self.tracking_markers = {}
             self._tracking_subjects = []
+            self._tracking_labels = {}
+            self._tracking_colors = {}
+            self._source_name = ""
             self.tracking_status_label.setText("tracking: not loaded")
             self.tracking_toggle.setEnabled(False)
         if refresh:
@@ -153,16 +196,25 @@ class VideoPanel(QWidget):
             font.setPointSize(9)
             font.setBold(True)
             painter.setFont(font)
-            for subject_id, (px, py) in sorted(self.tracking_markers.items()):
-                color = _subject_color(subject_id, self._tracking_subjects)
-                cx = int(max(0.0, min(float(width - 1), px)))
-                cy = int(max(0.0, min(float(height - 1), py)))
-                painter.setBrush(color)
-                painter.setPen(QPen(QColor("#202020"), 2))
-                painter.drawEllipse(QPoint(cx, cy), 10, 10)
-                painter.setPen(QPen(QColor("#FFFFFF"), 1))
-                label = subject_id.replace("_center", "")
-                painter.drawText(cx + 12, cy - 12, label)
+            for subject_id, parts in sorted(self.tracking_markers.items()):
+                color = self._tracking_colors.get(subject_id) or _subject_color(
+                    subject_id, self._tracking_subjects
+                )
+                primary_name = _primary_bodypart(parts)
+                for bodypart, (px, py) in sorted(parts.items(), key=lambda item: item[0].lower()):
+                    cx = int(max(0.0, min(float(width - 1), px)))
+                    cy = int(max(0.0, min(float(height - 1), py)))
+                    is_primary = bodypart == primary_name
+                    radius = 10 if is_primary else 5
+                    painter.setBrush(color)
+                    painter.setPen(QPen(QColor("#202020"), 2 if is_primary else 1))
+                    painter.drawEllipse(QPoint(cx, cy), radius, radius)
+                    painter.setPen(QPen(QColor("#FFFFFF"), 1))
+                    if is_primary:
+                        label = self._tracking_labels.get(subject_id) or subject_id
+                        painter.drawText(cx + 12, cy - 12, label)
+                    elif len(parts) > 1:
+                        painter.drawText(cx + 8, cy - 8, bodypart)
         if self.role_markers:
             for role, (rx, ry) in self.role_markers.items():
                 color = ROLE_COLORS.get(role, QColor("yellow"))
@@ -180,4 +232,3 @@ class VideoPanel(QWidget):
     def resizeEvent(self, event) -> None:  # type: ignore[override]
         super().resizeEvent(event)
         self._render()
-

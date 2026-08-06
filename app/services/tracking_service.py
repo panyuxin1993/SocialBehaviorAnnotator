@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import bisect
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -11,26 +11,55 @@ import pandas as pd
 from app.services.timestamp_service import TimestampService
 
 
-_SUBJECT_XY_RE = re.compile(r"^(.+)_center_x$", re.IGNORECASE)
-_SUBJECT_Y_RE = re.compile(r"^(.+)_center_y$", re.IGNORECASE)
+# ``{temp_id}_{bodypart}_x`` / ``_y`` — bodypart is the final token before axis.
+_BODYPART_XY_RE = re.compile(r"^(.+)_([^_]+)_(x|y)$", re.IGNORECASE)
 _SUBJECT_AREA_RE = re.compile(r"^(.+)_area$", re.IGNORECASE)
 _SUBJECT_PERIMETER_RE = re.compile(r"^(.+)_perimeter$", re.IGNORECASE)
+
+# Prefer these bodyparts (in order) when choosing a primary pose for kinematics/overlay labels.
+_PRIMARY_BODYPART_PREFERENCE = ("center", "centroid", "body", "nose", "head", "kp0")
 
 
 @dataclass(frozen=True)
 class SubjectFrame:
-    x: float
-    y: float
+    """One tracked object at a single timestamp, with optional keypoints."""
+
+    keypoints: dict[str, tuple[float, float]] = field(default_factory=dict)
     area: float | None = None
     perimeter: float | None = None
 
+    @property
+    def x(self) -> float:
+        return self.primary_xy()[0]
+
+    @property
+    def y(self) -> float:
+        return self.primary_xy()[1]
+
+    def primary_xy(self) -> tuple[float, float]:
+        if not self.keypoints:
+            raise ValueError("SubjectFrame has no keypoints")
+        for name in _PRIMARY_BODYPART_PREFERENCE:
+            if name in self.keypoints:
+                return self.keypoints[name]
+        # Fall back to the first bodypart in stable sorted order.
+        first = sorted(self.keypoints.keys(), key=str.lower)[0]
+        return self.keypoints[first]
+
 
 class TrackingService:
-    """Per-frame animal center positions from a tracking CSV (e.g. ``TQT.csv``)."""
+    """Per-frame object poses from a tracking CSV.
+
+    Supports columns like:
+    - ``{temp_id}_center_x`` / ``{temp_id}_center_y``
+    - ``{temp_id}_{bodypart}_x`` / ``{temp_id}_{bodypart}_y`` (e.g. ``kp0``, ``kp1``)
+    - optional ``{temp_id}_area`` / ``{temp_id}_perimeter``
+    """
 
     def __init__(self) -> None:
         self.source_path: Path | None = None
         self.subjects: list[str] = []
+        self.bodyparts: list[str] = []
         self._unix_times: list[float] = []
         self._frames: list[dict[str, SubjectFrame]] = []
         self._clip_ids: list[str] = []
@@ -48,6 +77,7 @@ class TrackingService:
     def clear(self) -> None:
         self.source_path = None
         self.subjects = []
+        self.bodyparts = []
         self._unix_times = []
         self._frames = []
         self._clip_ids = []
@@ -65,13 +95,14 @@ class TrackingService:
         columns = [str(c).strip() for c in df.columns]
         df.columns = columns
 
-        subject_cols = _subject_column_map(columns)
+        keypoint_cols = _keypoint_column_map(columns)
         area_cols = _subject_scalar_column_map(columns, _SUBJECT_AREA_RE)
         perimeter_cols = _subject_scalar_column_map(columns, _SUBJECT_PERIMETER_RE)
-        if not subject_cols:
+        if not keypoint_cols:
             raise ValueError(
                 "No tracking position columns found. Expected pairs like "
-                "'rat003_center_x' and 'rat003_center_y'."
+                "'{temp_id}_center_x'/'_y' or '{temp_id}_{bodypart}_x'/'_y' "
+                "(e.g. 'obj1_kp0_x', 'obj1_kp0_y')."
             )
 
         time_col = _pick_column(columns, ("timestamp", "unix_timestamp", "time", "cam_frame_time"))
@@ -80,7 +111,11 @@ class TrackingService:
 
         clip_col = _pick_column(columns, ("clip", "clip_id", "video_id"))
 
-        subjects = sorted(subject_cols.keys())
+        subjects = sorted(keypoint_cols.keys())
+        bodyparts = sorted(
+            {bp for parts in keypoint_cols.values() for bp in parts.keys()},
+            key=str.lower,
+        )
         unix_times: list[float] = []
         frames: list[dict[str, SubjectFrame]] = []
         clip_ids: list[str] = []
@@ -95,16 +130,20 @@ class TrackingService:
                 continue
 
             frame_data: dict[str, SubjectFrame] = {}
-            for subject_id, (x_col, y_col) in subject_cols.items():
-                xy = _read_xy(row.get(x_col), row.get(y_col))
-                if xy is None:
+            for subject_id, bodypart_cols in keypoint_cols.items():
+                keypoints: dict[str, tuple[float, float]] = {}
+                for bodypart, (x_col, y_col) in bodypart_cols.items():
+                    xy = _read_xy(row.get(x_col), row.get(y_col))
+                    if xy is not None:
+                        keypoints[bodypart] = xy
+                if not keypoints:
                     continue
                 area_col = area_cols.get(subject_id)
                 perim_col = perimeter_cols.get(subject_id)
                 area = _read_positive_scalar(row.get(area_col)) if area_col else None
                 perimeter = _read_positive_scalar(row.get(perim_col)) if perim_col else None
                 frame_data[subject_id] = SubjectFrame(
-                    x=xy[0], y=xy[1], area=area, perimeter=perimeter
+                    keypoints=keypoints, area=area, perimeter=perimeter
                 )
             frames.append(frame_data)
             if clip_col is not None:
@@ -117,6 +156,7 @@ class TrackingService:
 
         self.source_path = path
         self.subjects = subjects
+        self.bodyparts = bodyparts
         self._unix_times = unix_times
         self._frames = frames
         self._clip_ids = clip_ids
@@ -127,31 +167,28 @@ class TrackingService:
         frame_index: int,
         video_timestamps: list[float],
     ) -> dict[str, tuple[float, float]]:
-        """Return subject_id → (pixel x, pixel y) for the closest tracking row to this video frame."""
-        if not self.is_loaded:
-            return {}
-
-        if video_timestamps:
-            idx = max(0, min(int(frame_index), len(video_timestamps) - 1))
-            target_unix = float(video_timestamps[idx])
-            if not self._unix_times:
-                return {}
-            if not self._timestamp_in_range(target_unix):
-                return {}
-            row_idx = self._nearest_row_index(target_unix)
-            if abs(self._unix_times[row_idx] - target_unix) > self._max_match_delta:
-                return {}
-        else:
-            row_idx = int(frame_index)
-            if row_idx < 0 or row_idx >= len(self._frames):
-                return {}
-
-        if row_idx < 0 or row_idx >= len(self._frames):
-            return {}
-        return self._poses_at_row(row_idx)
+        """Return subject_id → primary (x, y) for the closest tracking row to this video frame."""
+        keypoints = self.keypoints_for_frame(frame_index, video_timestamps)
+        return {sid: _primary_xy(parts) for sid, parts in keypoints.items()}
 
     def poses_for_unix(self, target_unix: float) -> dict[str, tuple[float, float]]:
-        """Return subject_id → (pixel x, pixel y) for the closest tracking row to ``target_unix``."""
+        """Return subject_id → primary (x, y) for the closest tracking row to ``target_unix``."""
+        keypoints = self.keypoints_for_unix(target_unix)
+        return {sid: _primary_xy(parts) for sid, parts in keypoints.items()}
+
+    def keypoints_for_frame(
+        self,
+        frame_index: int,
+        video_timestamps: list[float],
+    ) -> dict[str, dict[str, tuple[float, float]]]:
+        """Return subject_id → bodypart → (x, y) for the closest tracking row."""
+        row_idx = self._row_index_for_frame(frame_index, video_timestamps)
+        if row_idx is None:
+            return {}
+        return self._keypoints_at_row(row_idx)
+
+    def keypoints_for_unix(self, target_unix: float) -> dict[str, dict[str, tuple[float, float]]]:
+        """Return subject_id → bodypart → (x, y) for the closest tracking row."""
         if not self.is_loaded:
             return {}
         if not self._timestamp_in_range(target_unix):
@@ -159,15 +196,41 @@ class TrackingService:
         row_idx = self._nearest_row_index(target_unix)
         if abs(self._unix_times[row_idx] - target_unix) > self._max_match_delta:
             return {}
-        return self._poses_at_row(row_idx)
+        return self._keypoints_at_row(row_idx)
 
-    def _poses_at_row(self, row_idx: int) -> dict[str, tuple[float, float]]:
+    def _row_index_for_frame(
+        self,
+        frame_index: int,
+        video_timestamps: list[float],
+    ) -> int | None:
+        if not self.is_loaded:
+            return None
+
+        if video_timestamps:
+            idx = max(0, min(int(frame_index), len(video_timestamps) - 1))
+            target_unix = float(video_timestamps[idx])
+            if not self._timestamp_in_range(target_unix):
+                return None
+            row_idx = self._nearest_row_index(target_unix)
+            if abs(self._unix_times[row_idx] - target_unix) > self._max_match_delta:
+                return None
+            return row_idx
+
+        row_idx = int(frame_index)
+        if row_idx < 0 or row_idx >= len(self._frames):
+            return None
+        return row_idx
+
+    def _keypoints_at_row(self, row_idx: int) -> dict[str, dict[str, tuple[float, float]]]:
         if row_idx < 0 or row_idx >= len(self._frames):
             return {}
         frame = self._frames[row_idx]
         if not frame:
             return {}
-        return {sid: (f.x, f.y) for sid, f in frame.items()}
+        return {sid: dict(sf.keypoints) for sid, sf in frame.items() if sf.keypoints}
+
+    def _poses_at_row(self, row_idx: int) -> dict[str, tuple[float, float]]:
+        return {sid: _primary_xy(parts) for sid, parts in self._keypoints_at_row(row_idx).items()}
 
     def _timestamp_in_range(self, target_unix: float) -> bool:
         times = self._unix_times
@@ -203,6 +266,14 @@ class TrackingService:
         return pos
 
 
+def _primary_xy(keypoints: dict[str, tuple[float, float]]) -> tuple[float, float]:
+    for name in _PRIMARY_BODYPART_PREFERENCE:
+        if name in keypoints:
+            return keypoints[name]
+    first = sorted(keypoints.keys(), key=str.lower)[0]
+    return keypoints[first]
+
+
 def _pick_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:
     lower_map = {c.lower(): c for c in columns}
     for name in candidates:
@@ -232,22 +303,27 @@ def _read_positive_scalar(value: object) -> float | None:
     return v
 
 
-def _subject_column_map(columns: list[str]) -> dict[str, tuple[str, str]]:
-    x_cols: dict[str, str] = {}
-    y_cols: dict[str, str] = {}
+def _keypoint_column_map(columns: list[str]) -> dict[str, dict[str, tuple[str, str]]]:
+    """Map ``temp_id → bodypart → (x_col, y_col)`` from ``{id}_{bodypart}_x/y`` headers."""
+    x_cols: dict[tuple[str, str], str] = {}
+    y_cols: dict[tuple[str, str], str] = {}
     for col in columns:
-        mx = _SUBJECT_XY_RE.match(col)
-        if mx:
-            x_cols[mx.group(1)] = col
+        m = _BODYPART_XY_RE.match(col)
+        if not m:
             continue
-        my = _SUBJECT_Y_RE.match(col)
-        if my:
-            y_cols[my.group(1)] = col
+        temp_id, bodypart, axis = m.group(1), m.group(2), m.group(3).lower()
+        key = (temp_id, bodypart)
+        if axis == "x":
+            x_cols[key] = col
+        else:
+            y_cols[key] = col
 
-    out: dict[str, tuple[str, str]] = {}
-    for subject_id in sorted(set(x_cols) | set(y_cols)):
-        if subject_id in x_cols and subject_id in y_cols:
-            out[subject_id] = (x_cols[subject_id], y_cols[subject_id])
+    out: dict[str, dict[str, tuple[str, str]]] = {}
+    for key in sorted(set(x_cols) | set(y_cols), key=lambda item: (item[0].lower(), item[1].lower())):
+        if key not in x_cols or key not in y_cols:
+            continue
+        temp_id, bodypart = key
+        out.setdefault(temp_id, {})[bodypart] = (x_cols[key], y_cols[key])
     return out
 
 

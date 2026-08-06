@@ -30,12 +30,27 @@ class KinematicsSeries:
     window_end_s: float
 
 
-def resolve_tracking_subject(animal_or_subject: str, subjects: list[str]) -> str | None:
+def resolve_tracking_subject(
+    animal_or_subject: str,
+    subjects: list[str],
+    id_mapping: dict[str, str] | None = None,
+) -> str | None:
     """Map annotation animal name or tracking id to a tracking CSV subject id."""
     token = (animal_or_subject or "").strip()
     if not token:
         return None
     lower = token.lower()
+
+    if id_mapping:
+        for temp_id, animal in id_mapping.items():
+            if animal.strip().lower() == lower and temp_id in subjects:
+                return temp_id
+        if token in subjects:
+            return token
+        for sid in subjects:
+            if sid.lower() == lower:
+                return sid
+
     for sid in subjects:
         if sid.lower() == lower:
             return sid
@@ -55,6 +70,7 @@ def compute_pair_kinematics(
     end_unix: float | None = None,
     pre_seconds: float = 2.0,
     post_seconds: float = 2.0,
+    id_mapping: dict[str, str] | None = None,
 ) -> KinematicsSeries | None:
     """
     Distance (px), egocentric-frame relative speed per focal rat (px/s), and egocentric
@@ -64,8 +80,8 @@ def compute_pair_kinematics(
         return None
 
     subjects = tracking.subjects
-    sid_a = resolve_tracking_subject(rat_a, subjects)
-    sid_b = resolve_tracking_subject(rat_b, subjects)
+    sid_a = resolve_tracking_subject(rat_a, subjects, id_mapping=id_mapping)
+    sid_b = resolve_tracking_subject(rat_b, subjects, id_mapping=id_mapping)
     if sid_a is None or sid_b is None:
         return None
 

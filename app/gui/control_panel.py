@@ -70,6 +70,7 @@ class ControlPanel(QWidget):
         self._editing_iloc: Optional[int] = None
         self._loaded_event_id: str = ""
         self._tracking_service: TrackingService | None = None
+        self._id_mapping: dict[str, str] = {}
         self._id_images_dir: Path | None = None
         self._id_image_index: dict[str, Path] = {}
         self._id_photo_thumb_height = 96
@@ -174,9 +175,14 @@ class ControlPanel(QWidget):
         self.id_photos_scroll.setWidget(self.id_photos_container)
         return self.id_photos_scroll
 
-    def set_tracking_service(self, tracking: TrackingService | None) -> None:
+    def set_tracking_service(
+        self,
+        tracking: TrackingService | None,
+        id_mapping: dict[str, str] | None = None,
+    ) -> None:
         self._tracking_service = tracking if tracking is not None and tracking.is_loaded else None
-        self.kinematics_widget.set_tracking(self._tracking_service)
+        self._id_mapping = dict(id_mapping or {})
+        self.kinematics_widget.set_tracking(self._tracking_service, id_mapping=self._id_mapping)
         self._refresh_zoom_preview()
 
     def set_id_images_dir(self, path: str | Path | None) -> None:
@@ -759,7 +765,7 @@ class ControlPanel(QWidget):
             return
         if not hasattr(self, "_current_unix"):
             return
-        poses = self._tracking_service.poses_for_unix(float(self._current_unix))
+        poses = self._tracking_service.keypoints_for_unix(float(self._current_unix))
         if not poses:
             return
 
@@ -770,34 +776,56 @@ class ControlPanel(QWidget):
         font.setBold(True)
         painter.setFont(font)
         radius = max(4, min(10, max(1, pixmap.height()) // 18))
+        small_radius = max(2, radius // 2)
         label_offset = radius + 4
         subjects = self._tracking_service.subjects
+        primary_preference = ("center", "centroid", "body", "nose", "head", "kp0")
 
-        for subject_id, (px, py) in sorted(poses.items()):
-            lx = int(px) - crop_x1
-            ly = int(py) - crop_y1
-            margin = radius + 40
-            if lx < -margin or ly < -margin or lx > crop_w + margin or ly > crop_h + margin:
-                continue
-            lx = int(max(0.0, min(float(crop_w - 1), lx)))
-            ly = int(max(0.0, min(float(crop_h - 1), ly)))
+        for subject_id, parts in sorted(poses.items()):
             color = self._marker_color_for_subject(subject_id, subjects)
-            painter.setBrush(color)
-            painter.setPen(QPen(QColor("#202020"), 2))
-            painter.drawEllipse(QPoint(lx, ly), radius, radius)
-            painter.setPen(QPen(QColor("#FFFFFF"), 1))
-            painter.drawText(lx + label_offset, ly - label_offset, self._label_for_subject(subject_id, subjects))
+            primary_name = next((n for n in primary_preference if n in parts), None)
+            if primary_name is None:
+                primary_name = sorted(parts.keys(), key=str.lower)[0]
+            for bodypart, (px, py) in sorted(parts.items(), key=lambda item: item[0].lower()):
+                lx = int(px) - crop_x1
+                ly = int(py) - crop_y1
+                margin = radius + 40
+                if lx < -margin or ly < -margin or lx > crop_w + margin or ly > crop_h + margin:
+                    continue
+                lx = int(max(0.0, min(float(crop_w - 1), lx)))
+                ly = int(max(0.0, min(float(crop_h - 1), ly)))
+                is_primary = bodypart == primary_name
+                r = radius if is_primary else small_radius
+                painter.setBrush(color)
+                painter.setPen(QPen(QColor("#202020"), 2 if is_primary else 1))
+                painter.drawEllipse(QPoint(lx, ly), r, r)
+                painter.setPen(QPen(QColor("#FFFFFF"), 1))
+                if is_primary:
+                    painter.drawText(
+                        lx + label_offset,
+                        ly - label_offset,
+                        self._label_for_subject(subject_id, subjects),
+                    )
+                elif len(parts) > 1:
+                    painter.drawText(lx + label_offset, ly - label_offset, bodypart)
         painter.end()
 
     def _label_for_subject(self, subject_id: str, subjects: list[str]) -> str:
+        animal = self._id_mapping.get(subject_id)
+        if animal and str(animal).strip():
+            return f"{str(animal).strip()} ({subject_id})"
         for name in self.animal_names:
-            if resolve_tracking_subject(name, subjects) == subject_id:
+            if resolve_tracking_subject(name, subjects, id_mapping=self._id_mapping) == subject_id:
                 return name
         return subject_id.replace("_center", "")
 
     def _marker_color_for_subject(self, subject_id: str, subjects: list[str]) -> QColor:
+        animal = self._id_mapping.get(subject_id)
+        if animal and animal in self.animal_names:
+            idx = self.animal_names.index(animal)
+            return QColor(ANIMAL_COLORS[idx % len(ANIMAL_COLORS)])
         for row, name in enumerate(self.animal_names):
-            if resolve_tracking_subject(name, subjects) == subject_id:
+            if resolve_tracking_subject(name, subjects, id_mapping=self._id_mapping) == subject_id:
                 return QColor(ANIMAL_COLORS[row % len(ANIMAL_COLORS)])
         try:
             idx = subjects.index(subject_id)
@@ -830,7 +858,7 @@ class ControlPanel(QWidget):
         for name in (self._first_animal_with_role("initiator"), self._first_animal_with_role("victim")):
             if not name:
                 continue
-            sid = resolve_tracking_subject(name, subjects)
+            sid = resolve_tracking_subject(name, subjects, id_mapping=self._id_mapping)
             if sid and sid in poses:
                 return self._pixel_to_normalized(*poses[sid])
         sid = next(iter(sorted(poses.keys())))

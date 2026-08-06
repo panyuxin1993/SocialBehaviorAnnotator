@@ -43,7 +43,9 @@ class OpenProjectDialog(QDialog):
         self._ann_edit = QLineEdit()
         self._ann_edit.setPlaceholderText("Path to annotation table (.csv / .xlsx) or create new…")
         self._tracking_edit = QLineEdit()
-        self._tracking_edit.setPlaceholderText("Optional: tracking CSV (e.g. TQT.csv)…")
+        self._tracking_edit.setPlaceholderText(
+            "Optional: tracking CSV ({id}_center_x/y or {id}_{bodypart}_x/y)…"
+        )
         self._restore_last_paths()
         self._last_video_dir_for_sync = self._path_dir(self._video_edit.text())
 

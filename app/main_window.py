@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, Qt, QSettings
-from PySide6.QtGui import QCloseEvent, QKeyEvent
+from PySide6.QtGui import QCloseEvent, QColor, QKeyEvent
 from PySide6.QtWidgets import (
     QDialog,
     QInputDialog,
@@ -29,8 +29,14 @@ from app.gui.control_panel import ControlPanel
 from app.gui.navigator_panel import NavigatorPanel
 from app.gui.event_type_editor import EventTypeEditor
 from app.gui.animal_list_editor import AnimalListEditor
+from app.gui.colors import ANIMAL_COLORS
 from app.config_loader import repo_config_dir
 from app.services.annotation_service import AnnotationService
+from app.services.id_mapping_service import (
+    IdMappingService,
+    hit_radius_px,
+    nearest_temp_id,
+)
 from app.services.timestamp_service import TimestampService
 from app.services.tracking_service import TrackingService
 from app.services.video_service import VideoService
@@ -48,6 +54,8 @@ class MainWindow(QMainWindow):
         self.timestamp_service = TimestampService()
         self.tracking_service = TrackingService()
         self.annotation_service = AnnotationService()
+        self.id_mapping_service = IdMappingService()
+        self._id_mapping_mode = False
 
         self.video_panel = VideoPanel()
         self.control_panel = ControlPanel()
@@ -115,7 +123,7 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
     def _connect_signals(self) -> None:
-        self.video_panel.frame_clicked.connect(self.control_panel.handle_frame_click_for_role)
+        self.video_panel.frame_clicked.connect(self._on_frame_clicked)
         self.control_panel.request_seek_frame.connect(self._seek_to_frame)
         self.navigator_panel.seek_to_frame.connect(self._seek_to_frame)
         self.navigator_panel.seek_to_datetime.connect(self._seek_to_datetime)
@@ -137,8 +145,19 @@ class MainWindow(QMainWindow):
         save_action = file_menu.addAction("Save annotations")
         save_action.triggered.connect(self._save_annotations)
 
-        load_tracking_action = file_menu.addAction("Load tracking CSV…")
+        tracking_menu = self.menuBar().addMenu("Tracking")
+        load_tracking_action = tracking_menu.addAction("Load tracking CSV…")
         load_tracking_action.triggered.connect(self._load_tracking_csv)
+        clear_tracking_action = tracking_menu.addAction("Clear tracking")
+        clear_tracking_action.triggered.connect(lambda: self._clear_tracking())
+        tracking_menu.addSeparator()
+        self._map_ids_action = tracking_menu.addAction("Map IDs…")
+        self._map_ids_action.setCheckable(True)
+        self._map_ids_action.triggered.connect(self._toggle_id_mapping_mode)
+        reload_mapping_action = tracking_menu.addAction("Reload ID mapping")
+        reload_mapping_action.triggered.connect(self._reload_id_mapping)
+        save_mapping_action = tracking_menu.addAction("Save ID mapping")
+        save_mapping_action.triggered.connect(self._save_id_mapping)
 
         annotation_menu = self.menuBar().addMenu("Annotation")
         edit_types_action = annotation_menu.addAction("Event types…")
@@ -228,14 +247,22 @@ class MainWindow(QMainWindow):
             self.navigator_panel.pause_playback()
             self._seek_to_frame(0)
             self.statusBar().showMessage("Project loaded.", 4000)
+            video_frames = int(self.video_service.total_frames)
+            ts_frames = len(self.timestamp_service.timestamps)
             self.control_panel.append_log(f"Project loaded: video={video_path}")
             self.control_panel.append_log(f"Timestamps: {timestamp_path}")
+            self.control_panel.append_log(
+                f"Frame count: video={video_frames}, timestamps={ts_frames}"
+                + ("" if video_frames == ts_frames else " (MISMATCH)")
+            )
             self.control_panel.append_log(f"Annotations: {table_path}")
             if self.tracking_service.is_loaded and self.tracking_service.source_path is not None:
+                bodyparts = ", ".join(self.tracking_service.bodyparts) or "—"
                 self.control_panel.append_log(
                     f"Tracking: {self.tracking_service.source_path} "
                     f"({self.tracking_service.row_count} rows, "
-                    f"{len(self.tracking_service.subjects)} subjects)"
+                    f"{len(self.tracking_service.subjects)} subjects, "
+                    f"bodyparts=[{bodyparts}])"
                 )
             if self.annotation_service.id_images_dir and Path(self.annotation_service.id_images_dir).is_dir():
                 self.control_panel.append_log(f"ID images: {self.annotation_service.id_images_dir}")
@@ -325,43 +352,65 @@ class MainWindow(QMainWindow):
         self.control_panel.update_kinematics_playhead(unix_value)
 
     def _sync_tracking_to_control_panel(self) -> None:
-        self.control_panel.set_tracking_service(self.tracking_service)
+        self.control_panel.set_tracking_service(
+            self.tracking_service,
+            id_mapping=self.id_mapping_service.mapping,
+        )
         self.control_panel.refresh_kinematics()
+
+    def _load_id_mapping_for_tracking(self, tracking_path: str | Path) -> None:
+        loaded = self.id_mapping_service.load_sidecar(tracking_path)
+        if loaded and self.id_mapping_service.path is not None:
+            n = len(self.id_mapping_service.mapping)
+            self.control_panel.append_log(
+                f"ID mapping loaded: {self.id_mapping_service.path} ({n} entries)"
+            )
+        elif self.id_mapping_service.path is not None:
+            self.control_panel.append_log(
+                f"ID mapping: no sidecar yet ({self.id_mapping_service.path.name})"
+            )
+
+    def _tracking_overlay_labels(self) -> dict[str, str]:
+        return {
+            sid: self.id_mapping_service.label_for(sid)
+            for sid in self.tracking_service.subjects
+        }
+
+    def _tracking_overlay_colors(self) -> dict[str, QColor]:
+        colors: dict[str, QColor] = {}
+        animals = self.annotation_service.animal_names
+        for sid in self.tracking_service.subjects:
+            animal = self.id_mapping_service.animal_for(sid)
+            if animal and animal in animals:
+                idx = animals.index(animal)
+                colors[sid] = QColor(ANIMAL_COLORS[idx % len(ANIMAL_COLORS)])
+        return colors
 
     def _load_or_clear_tracking(self, tracking_path: str) -> None:
         path = (tracking_path or "").strip()
         if not path:
-            self.tracking_service.clear()
-            self.video_panel.set_tracking_overlay({}, loaded=False)
-            self._sync_tracking_to_control_panel()
+            self._clear_tracking(log=False)
             return
         if not Path(path).is_file():
-            self.tracking_service.clear()
-            self.video_panel.set_tracking_overlay({}, loaded=False)
+            self._clear_tracking(log=False)
             self.control_panel.append_log(f"Tracking file not found (skipped): {path}")
-            self._sync_tracking_to_control_panel()
             return
         self.tracking_service.load_file(path)
-        name = self.tracking_service.source_path.name if self.tracking_service.source_path else path
-        self.video_panel.set_tracking_overlay(
-            {},
-            subjects=self.tracking_service.subjects,
-            loaded=True,
-            source_name=name,
-        )
+        self._load_id_mapping_for_tracking(path)
+        self._apply_tracking_overlay({})
         self._sync_tracking_to_control_panel()
 
-    def _tracking_poses_for_frame(self, frame_index: int) -> dict[str, tuple[float, float]]:
+    def _tracking_poses_for_frame(self, frame_index: int) -> dict[str, dict[str, tuple[float, float]]]:
         if not self.tracking_service.is_loaded:
             return {}
-        return self.tracking_service.poses_for_frame(
+        return self.tracking_service.keypoints_for_frame(
             frame_index,
             self.timestamp_service.timestamps,
         )
 
     def _apply_tracking_overlay(
         self,
-        poses: dict[str, tuple[float, float]],
+        poses: dict[str, dict[str, tuple[float, float]]],
         *,
         refresh: bool = True,
     ) -> None:
@@ -372,6 +421,8 @@ class MainWindow(QMainWindow):
         self.video_panel.set_tracking_overlay(
             poses,
             subjects=self.tracking_service.subjects,
+            labels=self._tracking_overlay_labels(),
+            colors=self._tracking_overlay_colors(),
             loaded=True,
             source_name=name,
             refresh=refresh,
@@ -396,19 +447,179 @@ class MainWindow(QMainWindow):
             return
         try:
             self.tracking_service.load_file(path)
+            self._load_id_mapping_for_tracking(path)
             self._apply_tracking_overlay(
                 self._tracking_poses_for_frame(self.video_service.current_frame_index)
             )
             self._sync_tracking_to_control_panel()
+            bodyparts = ", ".join(self.tracking_service.bodyparts) or "—"
             self.control_panel.append_log(
                 f"Tracking loaded: {path} ({self.tracking_service.row_count} rows, "
-                f"{len(self.tracking_service.subjects)} subjects)"
+                f"{len(self.tracking_service.subjects)} subjects, bodyparts=[{bodyparts}])"
             )
             self.statusBar().showMessage("Tracking loaded.", 3000)
         except Exception as exc:
             QMessageBox.warning(self, "Tracking load failed", str(exc))
             self.control_panel.append_log(f"ERROR: tracking load — {exc}")
 
+    def _clear_tracking(self, *, log: bool = True) -> None:
+        self.tracking_service.clear()
+        self.id_mapping_service.clear()
+        self._set_id_mapping_mode(False)
+        self.video_panel.set_tracking_overlay({}, loaded=False)
+        self._sync_tracking_to_control_panel()
+        if log:
+            self.control_panel.append_log("Tracking cleared.")
+            self.statusBar().showMessage("Tracking cleared.", 3000)
+
+    def _toggle_id_mapping_mode(self, checked: bool) -> None:
+        self._set_id_mapping_mode(bool(checked))
+
+    def _set_id_mapping_mode(self, enabled: bool) -> None:
+        if enabled and not self.tracking_service.is_loaded:
+            QMessageBox.warning(self, "Map IDs", "Load a tracking CSV first.")
+            self._map_ids_action.blockSignals(True)
+            self._map_ids_action.setChecked(False)
+            self._map_ids_action.blockSignals(False)
+            self._id_mapping_mode = False
+            self.video_panel.set_mapping_mode(False)
+            return
+        self._id_mapping_mode = enabled
+        self._map_ids_action.blockSignals(True)
+        self._map_ids_action.setChecked(enabled)
+        self._map_ids_action.blockSignals(False)
+        self.video_panel.set_mapping_mode(enabled)
+        if enabled:
+            self.control_panel.append_log(
+                "ID mapping mode ON — click a tracked object, then choose an animal name."
+            )
+            self.statusBar().showMessage("ID mapping mode: click a tracked object.", 5000)
+        else:
+            self.control_panel.append_log("ID mapping mode OFF.")
+
+    def _reload_id_mapping(self) -> None:
+        if self.tracking_service.source_path is None:
+            QMessageBox.warning(self, "Reload ID mapping", "Load a tracking CSV first.")
+            return
+        try:
+            self._load_id_mapping_for_tracking(self.tracking_service.source_path)
+            self._apply_tracking_overlay(
+                self._tracking_poses_for_frame(self.video_service.current_frame_index)
+            )
+            self._sync_tracking_to_control_panel()
+            self.statusBar().showMessage("ID mapping reloaded.", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Reload ID mapping failed", str(exc))
+            self.control_panel.append_log(f"ERROR: ID mapping reload — {exc}")
+
+    def _save_id_mapping(self) -> None:
+        if self.tracking_service.source_path is None:
+            QMessageBox.warning(self, "Save ID mapping", "Load a tracking CSV first.")
+            return
+        if self.id_mapping_service.path is None:
+            self.id_mapping_service.bind_tracking_path(self.tracking_service.source_path)
+        try:
+            path = self.id_mapping_service.save_sidecar()
+            if path is None:
+                raise RuntimeError("No ID mapping path configured.")
+            self.control_panel.append_log(
+                f"ID mapping saved: {path} ({len(self.id_mapping_service.mapping)} entries)"
+            )
+            self.statusBar().showMessage("ID mapping saved.", 3000)
+        except Exception as exc:
+            QMessageBox.warning(self, "Save ID mapping failed", str(exc))
+            self.control_panel.append_log(f"ERROR: ID mapping save — {exc}")
+
+    def _on_frame_clicked(self, x: float, y: float) -> None:
+        # Always keep zoom preview updated.
+        self.control_panel.handle_frame_click_for_role(x, y)
+        if self._id_mapping_mode:
+            self._handle_id_mapping_click(x, y)
+
+    def _handle_id_mapping_click(self, x: float, y: float) -> None:
+        if not self.tracking_service.is_loaded:
+            return
+        frame = self.video_panel.current_frame
+        if frame is None:
+            return
+        height, width = int(frame.shape[0]), int(frame.shape[1])
+        px = float(max(0.0, min(1.0, x)) * (width - 1 if width > 1 else 0))
+        py = float(max(0.0, min(1.0, y)) * (height - 1 if height > 1 else 0))
+        keypoints = self._tracking_poses_for_frame(self.video_service.current_frame_index)
+        if not keypoints:
+            self.control_panel.append_log("No tracked object near click.")
+            return
+        temp_id = nearest_temp_id(
+            keypoints,
+            px,
+            py,
+            radius_px=hit_radius_px(width, height),
+        )
+        if temp_id is None:
+            self.control_panel.append_log("No tracked object near click.")
+            return
+        self._assign_animal_to_temp_id(temp_id)
+
+    def _assign_animal_to_temp_id(self, temp_id: str) -> None:
+        animals = list(self.annotation_service.animal_names)
+        if not animals:
+            QMessageBox.warning(
+                self,
+                "Map IDs",
+                "No annotation animal names configured.\n"
+                "Add them via Annotation → Animals… first.",
+            )
+            return
+
+        current = self.id_mapping_service.animal_for(temp_id)
+        items: list[str] = ["(Unmap)"]
+        for name in animals:
+            owner = self.id_mapping_service.temp_id_for(name)
+            if owner and owner != temp_id:
+                items.append(f"{name}  [currently {owner}]")
+            elif owner == temp_id:
+                items.append(f"{name}  [current]")
+            else:
+                items.append(name)
+
+        default_idx = 0
+        if current:
+            for i, item in enumerate(items):
+                if item == current or item.startswith(f"{current}  "):
+                    default_idx = i
+                    break
+
+        choice, ok = QInputDialog.getItem(
+            self,
+            "Map tracking ID",
+            f"Assign animal name to temporary ID “{temp_id}”:",
+            items,
+            default_idx,
+            False,
+        )
+        if not ok:
+            return
+
+        try:
+            if choice == "(Unmap)":
+                self.id_mapping_service.unmap(temp_id)
+                self.control_panel.append_log(f"Unmapped tracking ID {temp_id}")
+            else:
+                animal_name = choice.split("  [", 1)[0].strip()
+                self.id_mapping_service.assign(temp_id, animal_name)
+                self.control_panel.append_log(f"Mapped {temp_id} → {animal_name}")
+            if self.id_mapping_service.path is None and self.tracking_service.source_path is not None:
+                self.id_mapping_service.bind_tracking_path(self.tracking_service.source_path)
+            saved = self.id_mapping_service.save_sidecar()
+            if saved is not None:
+                self.control_panel.append_log(f"ID mapping saved: {saved}")
+            self._apply_tracking_overlay(
+                self._tracking_poses_for_frame(self.video_service.current_frame_index)
+            )
+            self._sync_tracking_to_control_panel()
+        except Exception as exc:
+            QMessageBox.warning(self, "Map IDs failed", str(exc))
+            self.control_panel.append_log(f"ERROR: ID mapping — {exc}")
     def _seek_to_datetime(self, dt_text: str) -> None:
         if not self.timestamp_service.timestamps:
             return
@@ -570,6 +781,11 @@ class MainWindow(QMainWindow):
         self.annotation_service.id_images_dir = new_id_images_dir
         self.control_panel.set_animal_names(new_animals)
         self.control_panel.set_id_images_dir(new_id_images_dir or None)
+        if self.tracking_service.is_loaded:
+            self._apply_tracking_overlay(
+                self._tracking_poses_for_frame(self.video_service.current_frame_index)
+            )
+            self._sync_tracking_to_control_panel()
         if self.annotation_service.table_path is not None:
             self._persist_id_images_dir_for_table(
                 self.annotation_service.table_path,

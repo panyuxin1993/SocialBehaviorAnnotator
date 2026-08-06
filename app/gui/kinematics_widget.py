@@ -23,6 +23,7 @@ class KinematicsWidget(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self._tracking: TrackingService | None = None
+        self._id_mapping: dict[str, str] = {}
         self._start_unix: float | None = None
         self._end_unix: float | None = None
         self._event_type: str = ""
@@ -63,7 +64,7 @@ class KinematicsWidget(QWidget):
         self._figure = Figure(figsize=(4.2, 5.2), tight_layout=True)
         self._canvas = FigureCanvas(self._figure)
         self._canvas.setMinimumHeight(280)
-        self._status = QLabel("Load tracking CSV and set event start to view kinematics.")
+        self._status = QLabel("Load tracking CSV (Tracking menu) and set event start to view kinematics.")
         self._status.setWordWrap(True)
         self._status.setStyleSheet("color: palette(mid);")
 
@@ -104,33 +105,69 @@ class KinematicsWidget(QWidget):
         if default_rat_b:
             self._default_rat_b = default_rat_b
 
-    def set_tracking(self, tracking: TrackingService | None) -> None:
+    def set_tracking(
+        self,
+        tracking: TrackingService | None,
+        id_mapping: dict[str, str] | None = None,
+    ) -> None:
         self._tracking = tracking if tracking is not None and tracking.is_loaded else None
+        self._id_mapping = dict(id_mapping or {})
         self._rebuild_subject_combos()
 
     def _rebuild_subject_combos(self) -> None:
         subjects = list(self._tracking.subjects) if self._tracking else []
+        # Prefer showing annotation names when mapped; keep temp IDs as fallback entries.
+        display_items: list[str] = []
+        value_by_display: dict[str, str] = {}
+        for sid in subjects:
+            animal = self._id_mapping.get(sid)
+            if animal and str(animal).strip():
+                label = f"{str(animal).strip()} ({sid})"
+            else:
+                label = sid
+            display_items.append(label)
+            value_by_display[label] = sid
+        self._combo_value_by_display = value_by_display
+
         for combo, user_picked, default in (
             (self.rat_a_combo, self._user_picked_a, self._default_rat_a),
             (self.rat_b_combo, self._user_picked_b, self._default_rat_b),
         ):
-            prev = combo.currentText()
+            prev_value = self._combo_subject_value(combo)
             combo.blockSignals(True)
             combo.clear()
-            combo.addItems(subjects)
-            if user_picked and prev in subjects:
-                combo.setCurrentText(prev)
-            elif default:
-                resolved = resolve_tracking_subject(default, subjects)
+            combo.addItems(display_items)
+            chosen = ""
+            if user_picked and prev_value:
+                for label, sid in value_by_display.items():
+                    if sid == prev_value:
+                        chosen = label
+                        break
+            if not chosen and default:
+                resolved = resolve_tracking_subject(
+                    default, subjects, id_mapping=self._id_mapping
+                )
                 if resolved:
-                    combo.setCurrentText(resolved)
+                    for label, sid in value_by_display.items():
+                        if sid == resolved:
+                            chosen = label
+                            break
+            if chosen:
+                combo.setCurrentText(chosen)
             combo.blockSignals(False)
 
+    def _combo_subject_value(self, combo: QComboBox) -> str:
+        text = combo.currentText().strip()
+        if not text:
+            return ""
+        mapping = getattr(self, "_combo_value_by_display", {})
+        return mapping.get(text, text)
+
     def rat_a_subject(self) -> str:
-        return self.rat_a_combo.currentText().strip()
+        return self._combo_subject_value(self.rat_a_combo)
 
     def rat_b_subject(self) -> str:
-        return self.rat_b_combo.currentText().strip()
+        return self._combo_subject_value(self.rat_b_combo)
 
     def apply_role_defaults(self, rat_a: str, rat_b: str) -> None:
         """Set combo defaults from initiator/victim when the user has not chosen manually."""
@@ -151,7 +188,7 @@ class KinematicsWidget(QWidget):
 
     def refresh_plot(self) -> None:
         if self._tracking is None:
-            self._clear_figure("Load a tracking CSV (File → Open project or Load tracking CSV…).")
+            self._clear_figure("Load a tracking CSV (Tracking → Load tracking CSV…).")
             return
         if self._start_unix is None:
             self._clear_figure("Set event start time to define the kinematics window.")
@@ -172,6 +209,7 @@ class KinematicsWidget(QWidget):
             rat_b,
             start_unix=self._start_unix,
             end_unix=self._end_unix,
+            id_mapping=self._id_mapping,
         )
         if series is None:
             self._clear_figure(
