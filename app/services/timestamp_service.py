@@ -133,6 +133,38 @@ class TimestampService:
         idx = max(0, min(frame_index, len(self._raw_timestamps) - 1))
         return self.format_raw_timestamp(self._raw_timestamps[idx])
 
+    def slice_raw(self, start_frame: int, end_frame: int) -> list[int | float]:
+        """Raw timestamp-file values for an inclusive frame range."""
+        if not self._raw_timestamps:
+            return []
+        start = max(0, int(start_frame))
+        end = min(len(self._raw_timestamps) - 1, int(end_frame))
+        if end < start:
+            return []
+        return list(self._raw_timestamps[start : end + 1])
+
+    @staticmethod
+    def save_raw_npy(path: str | Path, values: list[int | float]) -> Path:
+        """Write raw timestamp values as ``{stem}_ts.npy`` (same convention as project load)."""
+        out = Path(path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        if all(isinstance(v, int) and not isinstance(v, bool) for v in values):
+            array = np.asarray(values, dtype=np.int64)
+        else:
+            array = np.asarray(values, dtype=np.float64)
+        np.save(out, array)
+        return out
+
+    @staticmethod
+    def sidecar_path_for_video(video_path: str | Path) -> Path:
+        """``clip.mp4`` → ``clip_ts.npy``, matching Open-project auto-suggest."""
+        video = Path(video_path)
+        return video.with_name(f"{video.stem}_ts.npy")
+
+    @property
+    def raw_timestamps(self) -> list[int | float]:
+        return self._raw_timestamps
+
     @property
     def timestamps(self) -> list[float]:
         return self._unix_timestamps

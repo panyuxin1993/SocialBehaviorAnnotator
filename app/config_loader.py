@@ -13,18 +13,17 @@ CONFIG_DIR = _REPO_ROOT / "config"
 EventTypeSpec = tuple[str, str, str, bool]
 
 _BUILTIN_EVENT_TYPE_SPECS: list[EventTypeSpec] = [
-    ("FT", "fight", "#E53935", False),
-    ("CH", "chase", "#FB8C00", False),
-    ("PU", "push", "#1E88E5", False),
-    ("DF", "defend", "#43A047", False),
-    ("RB", "rob", "#6D4C41", False),
+    ("F", "fight", "#D32F2F", False),
+    ("C", "chase", "#E65100", False),
+    ("P", "push", "#FF6F00", False),
+    ("D", "defend", "#FFB300", False),
+    ("R", "rob", "#0288D1", False),
 ]
 
 # Extra lookup keys for ethogram fallbacks (synonyms not listed as separate CSV rows).
 _TYPE_COLOR_ALIASES: dict[str, str] = {
-    "fighting": "#E53935",
-    "chasing": "#FB8C00",
-    "mounting": "#8E24AA",
+    "fight": "#D32F2F",
+    "chase": "#E65100",
     "other": "#78909C",
 }
 
@@ -56,10 +55,22 @@ def _parse_environmental_cell(value: str) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "y", "env", "environmental"}
 
 
+def _event_types_delimiter(header_line: str) -> str:
+    """Detect comma vs tab. Type names may contain spaces, so never treat space as delimiter."""
+    tabs = header_line.count("\t")
+    commas = header_line.count(",")
+    if tabs > 0 and tabs >= commas:
+        return "\t"
+    return ","
+
+
 def parse_event_types_csv(path: Path) -> list[EventTypeSpec]:
-    """Parse ``abbr,type,color[,environmental]`` rows from a CSV file."""
+    """Parse ``abbr,type,color[,environmental]`` rows from a comma- or tab-separated file."""
     with path.open(newline="", encoding="utf-8") as f:
-        reader = csv.reader(f)
+        sample = f.readline()
+        delimiter = _event_types_delimiter(sample)
+        f.seek(0)
+        reader = csv.reader(f, delimiter=delimiter)
         rows = list(reader)
     if not rows:
         return []

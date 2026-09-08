@@ -18,6 +18,7 @@ from app.config_loader import default_type_color_map
 from app.services.annotation_service import annotation_datetime_to_unix, looks_like_full_datetime
 
 _NY = ZoneInfo("America/New_York")
+_CLIP_LEGEND_H = 22
 
 
 class EthogramWidget(QWidget):
@@ -505,6 +506,279 @@ class EthogramWidget(QWidget):
         finally:
             if painter.isActive():
                 painter.end()
+
+    @staticmethod
+    def clip_strip_height(n_animals: int, video_height: int) -> int:
+        """Pixel height for a stacked clip ethogram, capped at one-third of the video."""
+        n_lanes = max(1, int(n_animals))
+        raw = 18 * n_lanes + 28 + _CLIP_LEGEND_H
+        cap = max(48 + _CLIP_LEGEND_H, int(video_height) // 3) if video_height > 0 else raw
+        return max(48 + _CLIP_LEGEND_H, min(raw, cap))
+
+    @staticmethod
+    def _clip_window_x(frame_index: int, window_start: int, window_end: int, plot_w: int) -> int:
+        span = max(1, int(window_end) - int(window_start))
+        f = max(int(window_start), min(int(window_end), int(frame_index)))
+        if plot_w <= 1:
+            return 0
+        return int((f - int(window_start)) * (plot_w - 1) / span)
+
+    def _clip_strip_layout(
+        self,
+        width: int,
+        height: int,
+        animal_names: list[str],
+    ) -> tuple[int, int, int, int, float, int]:
+        margin = 6
+        animals = list(animal_names)
+        label_w = min(120, width // 4) if animals else 0
+        plot_x0 = margin + label_w
+        plot_w = max(1, width - plot_x0 - margin)
+        n_lanes = max(1, len(animals))
+        legend_h = min(_CLIP_LEGEND_H, max(0, height - 2 * margin - 16))
+        plot_h = max(1, height - 2 * margin - legend_h)
+        lane_h = max(8.0, plot_h / n_lanes)
+        return margin, plot_x0, plot_w, n_lanes, lane_h, legend_h
+
+    def render_clip_base_strip(
+        self,
+        width: int,
+        height: int,
+        window_start: int,
+        window_end: int,
+        animal_names: list[str],
+        type_keys: set[str] | None,
+    ) -> QImage:
+        """Static clip-window ethogram (lanes + events, no playhead)."""
+        width = max(1, int(width))
+        height = max(1, int(height))
+        img = QImage(width, height, QImage.Format.Format_RGB32)
+        img.fill(QColor(245, 245, 245))
+
+        animals = list(animal_names)
+        w0, w1 = int(window_start), int(window_end)
+        if w1 < w0:
+            w0, w1 = w1, w0
+        keys = {str(k).strip().lower() for k in (type_keys or set()) if str(k).strip()}
+        margin, plot_x0, plot_w, n_lanes, lane_h, legend_h = self._clip_strip_layout(
+            width, height, animals
+        )
+
+        painter = QPainter(img)
+        try:
+            painter.setRenderHint(QPainter.Antialiasing, True)
+            painter.setPen(QPen(QColor("#909090"), 1))
+            painter.drawRect(0, 0, width - 1, height - 1)
+
+            lane_rects: list[tuple[int, int]] = []
+            for lane in range(n_lanes):
+                y0 = int(margin + lane * lane_h)
+                y1 = int(min(height - margin, y0 + lane_h - 2))
+                rh = max(1, y1 - y0)
+                lane_rects.append((y0, rh))
+                painter.fillRect(plot_x0, y0, plot_w, rh, QColor(255, 255, 255))
+                painter.setPen(QPen(QColor(0, 0, 0, 50), 1))
+                painter.drawRect(plot_x0, y0, max(1, plot_w - 1), max(1, rh - 1))
+                if animals and lane < len(animals):
+                    painter.setPen(QColor("#404040"))
+                    painter.drawText(
+                        margin,
+                        y0,
+                        max(1, plot_x0 - margin - 4),
+                        rh,
+                        Qt.AlignRight | Qt.AlignVCenter,
+                        animals[lane],
+                    )
+
+            unique_events = self._unique_events_df()
+            if unique_events.empty or not keys:
+                unique_events = None
+
+            if unique_events is not None:
+                for _, row in unique_events.iterrows():
+                    if self._event_type_key(row) not in keys:
+                        continue
+                    start_f, end_f = self._event_frame_span(row)
+                    if start_f is None or end_f is None:
+                        continue
+                    if end_f < w0 or start_f > w1:
+                        continue
+                    clip_a = max(w0, int(start_f))
+                    clip_b = min(w1, int(end_f))
+                    xa = plot_x0 + self._clip_window_x(clip_a, w0, w1, plot_w)
+                    xb = plot_x0 + self._clip_window_x(clip_b, w0, w1, plot_w) + 1
+                    if xb <= xa:
+                        xb = min(plot_x0 + plot_w, xa + 2)
+                    patch_w = max(2, xb - xa)
+
+                    event_type = str(row.get("type", row.get("event_type", "other")))
+                    base_color = self._color_for_event_type(event_type)
+                    initiators = self._names_in_cell(row.get("initiator", ""))
+                    victims = self._names_in_cell(row.get("victim", ""))
+                    is_environmental = self._is_environmental_event(row)
+
+                    if is_environmental:
+                        y0 = lane_rects[0][0]
+                        y1 = lane_rects[-1][0] + lane_rects[-1][1]
+                        rh = max(1, y1 - y0)
+                        c = self._ethogram_fill_color(base_color)
+                        painter.fillRect(xa, y0, patch_w, rh, c)
+                        painter.setPen(QPen(QColor(0, 0, 0, 70), 1))
+                        painter.drawRect(xa, y0, max(1, patch_w - 1), max(1, rh - 1))
+                        continue
+
+                    if not animals:
+                        y0, rh = lane_rects[0]
+                        c = QColor(base_color)
+                        c.setAlpha(230)
+                        painter.fillRect(xa, y0, patch_w, rh, c)
+                        continue
+
+                    for lane, name in enumerate(animals):
+                        y0, rh = lane_rects[lane]
+                        draw_init = name in initiators
+                        draw_vict = name in victims
+                        if not draw_init and not draw_vict:
+                            continue
+                        if draw_init:
+                            c = QColor(base_color)
+                            c.setAlpha(255)
+                            painter.fillRect(xa, y0, patch_w, rh, c)
+                        if draw_vict:
+                            c = QColor(base_color)
+                            c.setAlpha(128)
+                            painter.fillRect(xa, y0, patch_w, rh, c)
+
+            self._paint_clip_legend(
+                painter,
+                width=width,
+                height=height,
+                margin=margin,
+                plot_x0=plot_x0,
+                legend_h=legend_h,
+                type_keys=keys,
+                window_start=w0,
+                window_end=w1,
+            )
+        finally:
+            if painter.isActive():
+                painter.end()
+        return img
+
+    def stamp_clip_playhead(
+        self,
+        base: QImage,
+        window_start: int,
+        window_end: int,
+        playhead_frame: int,
+        animal_names: list[str],
+    ) -> QImage:
+        """Copy ``base`` and draw the red playhead for this clip frame."""
+        img = QImage(base)
+        width = max(1, img.width())
+        height = max(1, img.height())
+        w0, w1 = int(window_start), int(window_end)
+        if w1 < w0:
+            w0, w1 = w1, w0
+        margin, plot_x0, plot_w, _n_lanes, _lane_h, legend_h = self._clip_strip_layout(
+            width, height, list(animal_names)
+        )
+        cursor_x = plot_x0 + self._clip_window_x(playhead_frame, w0, w1, plot_w)
+        cursor_x = max(plot_x0, min(plot_x0 + plot_w - 1, cursor_x))
+        lane_bottom = max(margin, height - margin - legend_h)
+        painter = QPainter(img)
+        try:
+            painter.setPen(QPen(QColor("#E53935"), 2))
+            painter.drawLine(cursor_x, margin, cursor_x, lane_bottom)
+        finally:
+            if painter.isActive():
+                painter.end()
+        return img
+
+    def _clip_legend_items(
+        self,
+        type_keys: set[str],
+        window_start: int,
+        window_end: int,
+    ) -> list[tuple[str, QColor]]:
+        """Unique (label, color) for event types drawn in this clip window."""
+        pairs: list[tuple[str, QColor]] = []
+        seen: set[str] = set()
+        df = self._unique_events_df()
+        if not df.empty and type_keys:
+            for _, row in df.iterrows():
+                key = self._event_type_key(row)
+                if key not in type_keys:
+                    continue
+                start_f, end_f = self._event_frame_span(row)
+                if start_f is None or end_f is None:
+                    continue
+                if end_f < window_start or start_f > window_end:
+                    continue
+                stored = str(row.get("type", row.get("event_type", ""))).strip()
+                label = self._type_legend_labels.get(key, stored or key)
+                label_key = label.strip().lower()
+                if not label_key or label_key in seen:
+                    continue
+                seen.add(label_key)
+                pairs.append((label, self._color_for_event_type(stored or key)))
+        if pairs:
+            return pairs
+        for key in sorted(type_keys):
+            label = self._type_legend_labels.get(key, key)
+            label_key = label.strip().lower()
+            if not label_key or label_key in seen:
+                continue
+            seen.add(label_key)
+            pairs.append((label, self._color_for_event_type(key)))
+        return pairs
+
+    def _paint_clip_legend(
+        self,
+        painter: QPainter,
+        *,
+        width: int,
+        height: int,
+        margin: int,
+        plot_x0: int,
+        legend_h: int,
+        type_keys: set[str],
+        window_start: int,
+        window_end: int,
+    ) -> None:
+        if legend_h <= 0 or not type_keys:
+            return
+        items = self._clip_legend_items(type_keys, window_start, window_end)
+        if not items:
+            return
+        legend_y = height - margin - legend_h
+        font = painter.font()
+        font.setPointSize(max(7, font.pointSize() - 1))
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        x = plot_x0
+        right = width - margin
+        swatch = 10
+        for label, color in items:
+            text_w = fm.horizontalAdvance(label)
+            need = swatch + 4 + text_w + 12
+            if x + need - 12 > right:
+                break
+            c = QColor(color)
+            c.setAlpha(255)
+            painter.fillRect(x, legend_y + max(0, (legend_h - swatch) // 2), swatch, swatch, c)
+            painter.setPen(QPen(QColor(0, 0, 0, 80), 1))
+            painter.drawRect(x, legend_y + max(0, (legend_h - swatch) // 2), swatch - 1, swatch - 1)
+            painter.setPen(QColor("#404040"))
+            painter.drawText(
+                x + swatch + 4,
+                legend_y,
+                text_w + 2,
+                legend_h,
+                Qt.AlignLeft | Qt.AlignVCenter,
+                label,
+            )
+            x += need
 
     def _frame_from_datetime_str(self, date_value, time_value) -> int | None:
         """Map ``date`` + ``start_time`` / ``end_time`` cells to a frame index."""

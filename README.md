@@ -11,6 +11,7 @@ Desktop toolbox for manual social-behavior annotation from video and timestamps.
   - **Left:** video (top) and navigator + ethogram (bottom)
   - **Right:** full-height event controls, role table, and a bottom **Console** log
 - Save event annotations back to the table format
+- Export MP4 clips of the current event, selected event types (with padding), or a custom start/end window, each with a matching `{clip}_ts.npy` timestamp file and an optional ethogram strip (selected animals and event types, playhead moving with the clip)
 - Optional full-frame extraction fallback for slow random video access
 
 ## Requirements
@@ -50,6 +51,7 @@ python -m app
    - add notes
    - submit event
 7. Save anytime via `File -> Save annotations`.
+8. Export clips via `File -> Export video clips…` (current event, selected types with padding, or a custom time window marked from the playhead). Each clip is written with a `{clip}_ts.npy` sidecar so it can be reopened as a project. Optionally burn an ethogram under the video with selected animals, event types, and a moving playhead.
 
 ## Timestamp JSON Format
 Supported JSON payloads:

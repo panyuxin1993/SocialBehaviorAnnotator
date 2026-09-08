@@ -135,10 +135,21 @@ class AnnotationService:
         ]
         self.annotations = self.table_store.normalize(pd.concat(parts, ignore_index=True))
 
+    def delete_event_at_iloc(self, iloc: int) -> dict:
+        """Remove the annotation row at positional index ``iloc``. Returns the deleted row as a dict."""
+        n = len(self.annotations)
+        if iloc < 0 or iloc >= n:
+            raise ValueError(f"Invalid annotation row index: {iloc}")
+        deleted = self.annotations.iloc[iloc].to_dict()
+        self.annotations = self.table_store.normalize(
+            self.annotations.drop(self.annotations.index[iloc]).reset_index(drop=True)
+        )
+        return deleted
+
     def generate_event_id(self) -> str:
         return uuid4().hex[:10]
 
-    def save(self) -> None:
+    def save(self, *, allow_empty: bool = False) -> None:
         if self.table_path is None:
             raise ValueError("No table path configured.")
         path = Path(self.table_path).expanduser().resolve()
@@ -147,7 +158,12 @@ class AnnotationService:
         self.annotations = self.table_store.normalize(self.annotations)
         expected_rows = len(self.annotations)
 
-        if expected_rows == 0 and path.exists() and path.suffix.lower() == ".csv":
+        if (
+            expected_rows == 0
+            and not allow_empty
+            and path.exists()
+            and path.suffix.lower() == ".csv"
+        ):
             try:
                 existing = pd.read_csv(path, encoding="utf-8-sig")
                 if len(existing) > 0:
@@ -173,6 +189,14 @@ class AnnotationService:
                     f"Wrote {expected_rows} event(s) to {path}, but the file now contains "
                     f"{len(written)} row(s). Close the file if it is open in Excel/Numbers "
                     "and try again."
+                )
+        if path.suffix.lower() == ".csv" and expected_rows == 0 and allow_empty:
+            # Confirm empty file still has headers.
+            written = pd.read_csv(path, encoding="utf-8-sig")
+            if len(written) != 0:
+                raise OSError(
+                    f"Expected an empty annotation file at {path}, but it contains "
+                    f"{len(written)} row(s)."
                 )
 
     def start_frames(
@@ -341,10 +365,17 @@ class AnnotationService:
 
     def _row_start_unix(self, row: pd.Series) -> float | None:
         """Parse this row's event start to Unix seconds (``ts_start`` or ``date`` + ``start_time``)."""
-        u = annotation_ts_to_unix(row.get("ts_start"))
+        return self._row_bound_unix(row, ts_col="ts_start", time_col="start_time")
+
+    def _row_end_unix(self, row: pd.Series) -> float | None:
+        """Parse this row's event end to Unix seconds (``ts_end`` or ``date`` + ``end_time``)."""
+        return self._row_bound_unix(row, ts_col="ts_end", time_col="end_time")
+
+    def _row_bound_unix(self, row: pd.Series, *, ts_col: str, time_col: str) -> float | None:
+        u = annotation_ts_to_unix(row.get(ts_col))
         if u is not None:
             return float(u)
-        st = row.get("start_time")
+        st = row.get(time_col)
         if st is None:
             return None
         try:
@@ -367,6 +398,70 @@ class AnnotationService:
             pass
         u = annotation_datetime_to_unix(st_s)
         return float(u) if u is not None else None
+
+    def event_unix_span(self, row: pd.Series) -> tuple[float | None, float | None]:
+        """Return ``(start_unix, end_unix)``. Missing end falls back to start."""
+        start = self._row_start_unix(row)
+        end = self._row_end_unix(row)
+        if end is None:
+            end = start
+        return start, end
+
+    def padded_frame_span(
+        self,
+        row: pd.Series,
+        video_timestamps: list[float] | None,
+        pad_before_s: float,
+        pad_after_s: float,
+        max_frame_index: int | None = None,
+    ) -> tuple[int | None, int | None]:
+        """Map an event row to a padded inclusive frame range, or ``(None, None)``."""
+        start_u, end_u = self.event_unix_span(row)
+        if start_u is None:
+            return None, None
+        if end_u is None:
+            end_u = start_u
+        start_u, end_u = float(start_u), float(end_u)
+        if end_u < start_u:
+            start_u, end_u = end_u, start_u
+        padded_start = start_u - float(pad_before_s)
+        padded_end = end_u + float(pad_after_s)
+        start_f = self._frame_index_from_unix(
+            padded_start, video_timestamps, max_frame_index=max_frame_index
+        )
+        end_f = self._frame_index_from_unix(
+            padded_end, video_timestamps, max_frame_index=max_frame_index
+        )
+        if start_f is None or end_f is None:
+            return None, None
+        if end_f < start_f:
+            start_f, end_f = end_f, start_f
+        return int(start_f), int(end_f)
+
+    def frame_from_user_text(
+        self,
+        text: str,
+        video_timestamps: list[float] | None = None,
+        max_frame_index: int | None = None,
+    ) -> int | None:
+        """Parse a frame index or annotation datetime into a clamped frame index."""
+        value = (text or "").strip()
+        if not value:
+            return None
+        signed_digits = value[1:] if value.startswith("-") and len(value) > 1 else value
+        if signed_digits.isdigit():
+            frame = int(value)
+            if max_frame_index is not None and max_frame_index >= 0:
+                return max(0, min(frame, max_frame_index))
+            if video_timestamps:
+                return max(0, min(frame, len(video_timestamps) - 1))
+            return max(0, frame)
+        unix_value = annotation_datetime_to_unix(value)
+        if unix_value is None:
+            return None
+        return self._frame_index_from_unix(
+            float(unix_value), video_timestamps, max_frame_index=max_frame_index
+        )
 
     def _frame_from_row(
         self,

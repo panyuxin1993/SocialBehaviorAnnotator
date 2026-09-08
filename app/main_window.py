@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPlainTextEdit,
+    QProgressDialog,
     QTextEdit,
     QSplitter,
     QVBoxLayout,
@@ -28,10 +29,17 @@ from app.gui.video_panel import VideoPanel
 from app.gui.control_panel import ControlPanel
 from app.gui.navigator_panel import NavigatorPanel
 from app.gui.event_type_editor import EventTypeEditor
+from app.gui.export_clips_dialog import (
+    SCOPE_CURRENT,
+    SCOPE_CUSTOM,
+    SCOPE_TYPES,
+    ExportClipsDialog,
+)
 from app.gui.animal_list_editor import AnimalListEditor
 from app.gui.colors import ANIMAL_COLORS
 from app.config_loader import repo_config_dir
 from app.services.annotation_service import AnnotationService
+from app.services.clip_export_service import ClipEthogramOverlay, ClipExportService, row_type_matches
 from app.services.id_mapping_service import (
     IdMappingService,
     hit_radius_px,
@@ -40,6 +48,8 @@ from app.services.id_mapping_service import (
 from app.services.timestamp_service import TimestampService
 from app.services.tracking_service import TrackingService
 from app.services.video_service import VideoService
+
+_BATCH_EXPORT_CONFIRM_THRESHOLD = 20
 
 
 
@@ -55,7 +65,9 @@ class MainWindow(QMainWindow):
         self.tracking_service = TrackingService()
         self.annotation_service = AnnotationService()
         self.id_mapping_service = IdMappingService()
+        self.clip_export_service = ClipExportService()
         self._id_mapping_mode = False
+        self._export_clips_dialog: ExportClipsDialog | None = None
 
         self.video_panel = VideoPanel()
         self.control_panel = ControlPanel()
@@ -128,6 +140,7 @@ class MainWindow(QMainWindow):
         self.navigator_panel.seek_to_frame.connect(self._seek_to_frame)
         self.navigator_panel.seek_to_datetime.connect(self._seek_to_datetime)
         self.control_panel.submit_event_requested.connect(self._on_submit_event)
+        self.control_panel.delete_event_requested.connect(self._on_delete_event)
 
         self.navigator_panel.next_event_requested.connect(self._jump_to_next_event)
         self.navigator_panel.previous_event_requested.connect(self._jump_to_previous_event)
@@ -144,6 +157,9 @@ class MainWindow(QMainWindow):
 
         save_action = file_menu.addAction("Save annotations")
         save_action.triggered.connect(self._save_annotations)
+
+        export_clips_action = file_menu.addAction("Export video clips…")
+        export_clips_action.triggered.connect(self._open_export_clips_dialog)
 
         tracking_menu = self.menuBar().addMenu("Tracking")
         load_tracking_action = tracking_menu.addAction("Load tracking CSV…")
@@ -712,14 +728,43 @@ class MainWindow(QMainWindow):
             self.control_panel.append_log(f"Saved event {event.event_id} ({event.event_type})")
             self.control_panel.reset_new_event_form()
 
-    def _save_annotations(self) -> None:
+    def _on_delete_event(self, iloc: int) -> None:
+        try:
+            deleted = self.annotation_service.delete_event_at_iloc(int(iloc))
+            eid = str(deleted.get("event_id", "")).strip() or "(unknown)"
+            event_type = str(deleted.get("type", "")).strip()
+            self._save_annotations(allow_empty=True)
+        except Exception as exc:
+            QMessageBox.critical(self, "Delete failed", str(exc))
+            self.control_panel.append_log(f"ERROR: event delete failed — {exc}")
+            return
+
+        self.navigator_panel.ethogram.set_data(
+            self.annotation_service.annotations,
+            self.video_service.current_frame_index,
+            self.video_service.total_frames,
+            self.timestamp_service.timestamps,
+            animal_names=self.annotation_service.animal_names,
+            fps=self.video_service.fps,
+            type_colors=self.control_panel.event_type_color_map(),
+            type_legend_labels=self.control_panel.event_type_legend_label_map(),
+            environmental_types=self.control_panel.environmental_type_keys(),
+        )
+        self.control_panel.btn_mode_create.setChecked(True)
+        self.control_panel.reset_new_event_form()
+        QMessageBox.information(self, "Deleted", f"Event {eid} deleted.")
+        self.control_panel.append_log(
+            f"Deleted event {eid}" + (f" ({event_type})" if event_type else "")
+        )
+
+    def _save_annotations(self, *, allow_empty: bool = False) -> None:
         try:
             row_count = len(self.annotation_service.annotations)
-            if row_count == 0:
+            if row_count == 0 and not allow_empty:
                 self.control_panel.append_log(
                     "WARNING: no events in memory — use Submit event to save annotations."
                 )
-            self.annotation_service.save()
+            self.annotation_service.save(allow_empty=allow_empty)
             table_path = self.annotation_service.table_path
             path_text = str(table_path) if table_path is not None else "(unknown path)"
             self.statusBar().showMessage("Annotations saved.", 3000)
@@ -729,6 +774,354 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Save failed", str(exc))
             self.control_panel.append_log(f"ERROR: save failed — {exc}")
+
+    def _open_export_clips_dialog(self) -> None:
+        if self.video_service.video_path is None:
+            QMessageBox.warning(self, "No video", "Load project inputs first.")
+            return
+        if self._export_clips_dialog is None:
+            dialog = ExportClipsDialog(self)
+            dialog.set_helpers(
+                get_playhead=self._export_playhead,
+                resolve_text=self._export_resolve_text,
+            )
+            dialog.export_requested.connect(self._run_export_clips)
+            dialog.settings_changed.connect(self._update_export_clips_preview)
+            default_dir = self.video_service.video_path.parent / "event_clips"
+            dialog.set_output_dir(default_dir)
+            self._export_clips_dialog = dialog
+        self._refresh_export_clips_dialog()
+        self._export_clips_dialog.show()
+        self._export_clips_dialog.raise_()
+        self._export_clips_dialog.activateWindow()
+
+    def _refresh_export_clips_dialog(self) -> None:
+        dialog = self._export_clips_dialog
+        if dialog is None:
+            return
+        has_event = self.control_panel._editing_iloc is not None
+        dialog.set_current_event_available(has_event)
+        extra_types = self._annotation_table_types()
+        specs = self.control_panel.event_type_specs()
+        dialog.set_type_options(specs, extra_types)
+        dialog.set_ethogram_type_options(specs, extra_types)
+        dialog.set_animal_options(self.annotation_service.animal_names)
+        if self.video_service.video_path is not None and not dialog.output_dir().as_posix():
+            dialog.set_output_dir(self.video_service.video_path.parent / "event_clips")
+        self._update_export_clips_preview()
+
+    def _export_playhead(self) -> tuple[int, str] | None:
+        if self.video_service.video_path is None:
+            return None
+        frame = int(self.video_service.current_frame_index)
+        dt_value, _unix, _raw = self.timestamp_service.timestamp_for_frame(frame)
+        return frame, dt_value
+
+    def _export_resolve_text(self, text: str) -> tuple[int, str] | None:
+        max_idx = self._max_video_frame_index()
+        frame = self.annotation_service.frame_from_user_text(
+            text,
+            self.timestamp_service.timestamps,
+            max_frame_index=max_idx,
+        )
+        if frame is None:
+            return None
+        dt_value, _unix, _raw = self.timestamp_service.timestamp_for_frame(frame)
+        return int(frame), dt_value
+
+    def _annotation_table_types(self) -> list[str]:
+        df = self.annotation_service.annotations
+        if df.empty or "type" not in df.columns:
+            return []
+        seen: set[str] = set()
+        out: list[str] = []
+        for value in df["type"].tolist():
+            if value is None:
+                continue
+            text = str(value).strip()
+            if not text or text.lower() == "nan":
+                continue
+            key = text.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+        return out
+
+    def _matching_event_ilocs(self, selected_keys: set[str]) -> list[int]:
+        df = self.annotation_service.annotations
+        if df.empty or "type" not in df.columns:
+            return []
+        matches: list[int] = []
+        for iloc in range(len(df)):
+            if row_type_matches(df.iloc[iloc].get("type"), selected_keys):
+                matches.append(iloc)
+        return matches
+
+    def _update_export_clips_preview(self) -> None:
+        dialog = self._export_clips_dialog
+        if dialog is None:
+            return
+        scope = dialog.scope()
+        if scope == SCOPE_CURRENT:
+            if self.control_panel._editing_iloc is None:
+                dialog.set_count_preview("No event loaded. Jump to an event first.")
+            else:
+                dialog.set_count_preview("1 event")
+            return
+        if scope == SCOPE_TYPES:
+            n = len(self._matching_event_ilocs(dialog.selected_type_keys()))
+            dialog.set_count_preview(
+                f"{n} event{'s' if n != 1 else ''} of selected types"
+            )
+            return
+        start = self.annotation_service.frame_from_user_text(
+            dialog.custom_start_text(),
+            self.timestamp_service.timestamps,
+            max_frame_index=self._max_video_frame_index(),
+        )
+        end = self.annotation_service.frame_from_user_text(
+            dialog.custom_end_text(),
+            self.timestamp_service.timestamps,
+            max_frame_index=self._max_video_frame_index(),
+        )
+        if start is None or end is None:
+            dialog.set_count_preview("1 custom clip — set start and end")
+            return
+        if end < start:
+            dialog.set_count_preview("Custom window: end must be at or after start")
+            return
+        n_frames = end - start + 1
+        fps = float(self.video_service.fps) if self.video_service.fps and self.video_service.fps > 0 else 30.0
+        seconds = n_frames / fps
+        dialog.set_count_preview(f"1 custom clip, {seconds:.1f} seconds ({n_frames} frames)")
+
+    def _export_ethogram_overlay(self, dialog: ExportClipsDialog) -> ClipEthogramOverlay | None:
+        if not dialog.ethogram_enabled():
+            return None
+        animals = dialog.selected_ethogram_animals()
+        if not animals:
+            return None
+        total = int(self.video_service.total_frames) if self.video_service.total_frames > 0 else 1
+        return ClipEthogramOverlay(
+            events=self.annotation_service.annotations,
+            timestamps=list(self.timestamp_service.timestamps),
+            total_frames=total,
+            animal_names=animals,
+            type_keys=dialog.selected_ethogram_type_keys(),
+            type_colors=self.control_panel.event_type_color_map(),
+            type_legend_labels=self.control_panel.event_type_legend_label_map(),
+            environmental_types=self.control_panel.environmental_type_keys(),
+            fps=float(self.video_service.fps or 0.0),
+        )
+
+    def _run_export_clips(self) -> None:
+        dialog = self._export_clips_dialog
+        if dialog is None:
+            return
+        if self.video_service.video_path is None:
+            QMessageBox.warning(self, "No video", "Load project inputs first.")
+            return
+        if not dialog.folder_edit.text().strip():
+            QMessageBox.warning(self, "No output folder", "Choose an output folder.")
+            return
+        out_dir = dialog.output_dir()
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            QMessageBox.warning(self, "Output folder", f"Could not create folder:\n{exc}")
+            return
+
+        jobs, skipped = self._build_export_jobs(out_dir)
+        if not jobs and not skipped:
+            QMessageBox.information(self, "Nothing to export", "No clips match the current settings.")
+            return
+        if not jobs:
+            detail = "\n".join(skipped[:8])
+            extra = f"\n… and {len(skipped) - 8} more." if len(skipped) > 8 else ""
+            QMessageBox.warning(
+                self,
+                "Nothing to export",
+                f"No clips could be resolved.\n\n{detail}{extra}",
+            )
+            return
+
+        if dialog.scope() == SCOPE_TYPES and len(jobs) >= _BATCH_EXPORT_CONFIRM_THRESHOLD:
+            answer = QMessageBox.question(
+                self,
+                "Export many clips",
+                f"Export {len(jobs)} clips to\n{out_dir}?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+        total_frames = max(1, sum(max(0, job.end_frame - job.start_frame + 1) for job in jobs))
+        progress = QProgressDialog("Exporting clips…", "Cancel", 0, total_frames, self)
+        progress.setWindowTitle("Export video clips")
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        def on_progress(step: int, total: int, message: str) -> None:
+            progress.setMaximum(total)
+            progress.setValue(min(step, total))
+            progress.setLabelText(message)
+            QApplication.processEvents()
+
+        result = self.clip_export_service.export_jobs(
+            self.video_service.video_path,
+            jobs,
+            self.video_service.fps,
+            raw_timestamps=self.timestamp_service.raw_timestamps,
+            ethogram=self._export_ethogram_overlay(dialog),
+            progress_callback=on_progress,
+            should_cancel=progress.wasCanceled,
+        )
+        progress.setValue(progress.maximum())
+        result.skipped.extend(skipped)
+        self._report_export_result(result, out_dir)
+
+    def _build_export_jobs(self, out_dir: Path):
+        dialog = self._export_clips_dialog
+        assert dialog is not None
+        jobs = []
+        skipped: list[str] = []
+        reserved: set[Path] = set()
+        max_idx = self._max_video_frame_index()
+        timestamps = self.timestamp_service.timestamps
+        scope = dialog.scope()
+
+        if scope == SCOPE_CUSTOM:
+            start = self.annotation_service.frame_from_user_text(
+                dialog.custom_start_text(),
+                timestamps,
+                max_frame_index=max_idx,
+            )
+            end = self.annotation_service.frame_from_user_text(
+                dialog.custom_end_text(),
+                timestamps,
+                max_frame_index=max_idx,
+            )
+            if start is None or end is None:
+                QMessageBox.warning(
+                    self,
+                    "Invalid custom window",
+                    "Set both start and end as a frame index or datetime.",
+                )
+                return [], []
+            if end < start:
+                QMessageBox.warning(
+                    self,
+                    "Invalid custom window",
+                    "End must be at or after start.",
+                )
+                return [], []
+            _dt, start_unix, _raw = self.timestamp_service.timestamp_for_frame(start)
+            jobs.append(
+                self.clip_export_service.build_custom_job(
+                    start_frame=start,
+                    end_frame=end,
+                    start_unix=start_unix or None,
+                    output_dir=out_dir,
+                    reserved_paths=reserved,
+                )
+            )
+            return jobs, skipped
+
+        ilocs: list[int]
+        if scope == SCOPE_CURRENT:
+            iloc = self.control_panel._editing_iloc
+            if iloc is None:
+                QMessageBox.warning(
+                    self,
+                    "No event loaded",
+                    "Jump to an event in the navigator first (Modify current event).",
+                )
+                return [], []
+            ilocs = [int(iloc)]
+        else:
+            ilocs = self._matching_event_ilocs(dialog.selected_type_keys())
+
+        df = self.annotation_service.annotations
+        pad_before = dialog.pad_before_s()
+        pad_after = dialog.pad_after_s()
+        for iloc in ilocs:
+            if iloc < 0 or iloc >= len(df):
+                skipped.append(f"row {iloc}: no longer in the table")
+                continue
+            built = self.clip_export_service.build_event_job(
+                df.iloc[iloc],
+                iloc,
+                annotation_service=self.annotation_service,
+                video_timestamps=timestamps,
+                max_frame_index=max_idx,
+                pad_before_s=pad_before,
+                pad_after_s=pad_after,
+                output_dir=out_dir,
+                reserved_paths=reserved,
+            )
+            if isinstance(built, str):
+                skipped.append(built)
+            else:
+                jobs.append(built)
+        return jobs, skipped
+
+    def _report_export_result(self, result, out_dir: Path) -> None:
+        written_n = len(result.written)
+        sidecar_n = len(getattr(result, "sidecars", []) or [])
+        skipped_n = len(result.skipped)
+        failed_n = len(result.failed)
+        parts = [f"Wrote {written_n} clip{'s' if written_n != 1 else ''} to {out_dir}."]
+        if sidecar_n:
+            parts.append(f"Wrote {sidecar_n} timestamp file{'s' if sidecar_n != 1 else ''}.")
+        elif written_n:
+            parts.append("No timestamp sidecars written.")
+        if result.cancelled:
+            parts.append("Export cancelled.")
+        if skipped_n:
+            parts.append(f"Skipped {skipped_n}.")
+        if failed_n:
+            parts.append(f"Failed {failed_n}.")
+        detail_lines = []
+        for path in result.written[:12]:
+            detail_lines.append(f"wrote {path.name}")
+            self.control_panel.append_log(f"Exported clip: {path}")
+        if written_n > 12:
+            detail_lines.append(f"… and {written_n - 12} more written.")
+        for path in result.sidecars[:12]:
+            detail_lines.append(f"wrote {path.name}")
+            self.control_panel.append_log(f"Exported timestamps: {path}")
+        if sidecar_n > 12:
+            detail_lines.append(f"… and {sidecar_n - 12} more timestamp files.")
+        for reason in result.skipped[:8]:
+            detail_lines.append(f"skipped {reason}")
+            self.control_panel.append_log(f"Clip export skipped: {reason}")
+        for reason in result.failed[:8]:
+            detail_lines.append(f"failed {reason}")
+            self.control_panel.append_log(f"ERROR: clip export — {reason}")
+        if skipped_n > 8:
+            detail_lines.append(f"… and {skipped_n - 8} more skipped.")
+        if failed_n > 8:
+            detail_lines.append(f"… and {failed_n - 8} more failed.")
+        message = " ".join(parts)
+        if detail_lines:
+            message = message + "\n\n" + "\n".join(detail_lines)
+        if result.failed or (not result.written and result.skipped):
+            QMessageBox.warning(self, "Export finished", message)
+        else:
+            QMessageBox.information(self, "Export finished", message)
+        self.statusBar().showMessage(
+            f"Exported {written_n} clip{'s' if written_n != 1 else ''}.",
+            5000,
+        )
+        if written_n:
+            self.control_panel.append_log(
+                f"Clip export finished: {written_n} written, {sidecar_n} timestamp file(s), "
+                f"{skipped_n} skipped, {failed_n} failed"
+                + (" (cancelled)" if result.cancelled else "")
+            )
 
     def _edit_event_types(self) -> None:
         """Open a dialog to edit the list of event types shown in the control panel."""

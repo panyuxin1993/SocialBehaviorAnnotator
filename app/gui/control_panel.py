@@ -50,6 +50,7 @@ ROLE_TO_COLUMN = {role: idx for idx, role in enumerate(ROLE_COLUMNS)}
 class ControlPanel(QWidget):
     request_seek_frame = Signal(int)
     submit_event_requested = Signal(EventRecord)
+    delete_event_requested = Signal(int)
     kinematics_refresh_requested = Signal()
 
     def __init__(self) -> None:
@@ -257,6 +258,7 @@ class ControlPanel(QWidget):
         self._mode_button_group.addButton(self.btn_mode_modify)
         self.btn_mode_create.setChecked(True)
         self.btn_mode_create.toggled.connect(self._on_mode_create_toggled)
+        self.btn_mode_modify.toggled.connect(self._on_mode_modify_toggled)
         row.addWidget(self.btn_mode_create)
         row.addWidget(self.btn_mode_modify)
         row.addStretch(1)
@@ -267,7 +269,11 @@ class ControlPanel(QWidget):
             self._editing_iloc = None
             self._loaded_event_id = ""
             self._reset_for_next_event()
+            self._update_delete_button_state()
 
+    def _on_mode_modify_toggled(self, checked: bool) -> None:
+        if checked:
+            self._update_delete_button_state()
     def _build_timing_group(self) -> QGroupBox:
         group = QGroupBox("Event Info")
         layout = QFormLayout(group)
@@ -459,7 +465,11 @@ class ControlPanel(QWidget):
         row = QWidget()
         layout = QGridLayout(row)
         self.submit_button = QPushButton("Submit event")
+        self.delete_button = QPushButton("Delete event")
+        self.delete_button.setEnabled(False)
+        self.delete_button.setToolTip("Delete the currently loaded event (Modify mode).")
         layout.addWidget(self.submit_button, 0, 0)
+        layout.addWidget(self.delete_button, 0, 1)
         return row
 
     def _build_console_group(self) -> QGroupBox:
@@ -879,6 +889,31 @@ class ControlPanel(QWidget):
         self.btn_set_start.clicked.connect(self._set_start_time_from_current)
         self.btn_set_end.clicked.connect(self._set_end_time_from_current)
         self.submit_button.clicked.connect(self._submit_event)
+        self.delete_button.clicked.connect(self._delete_event)
+
+    def _update_delete_button_state(self) -> None:
+        can_delete = self.btn_mode_modify.isChecked() and self._editing_iloc is not None
+        self.delete_button.setEnabled(bool(can_delete))
+
+    def _delete_event(self) -> None:
+        if not self.btn_mode_modify.isChecked() or self._editing_iloc is None:
+            QMessageBox.warning(
+                self,
+                "No event loaded",
+                "Jump to an event in the navigator first (Modify current event).",
+            )
+            return
+        eid = (self._loaded_event_id or "").strip() or "(unknown)"
+        answer = QMessageBox.question(
+            self,
+            "Delete event",
+            f"Delete event {eid}?\nThis cannot be undone.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.delete_event_requested.emit(int(self._editing_iloc))
 
     def _set_start_time_from_current(self) -> None:
         if not hasattr(self, "_current_frame"):
@@ -990,6 +1025,7 @@ class ControlPanel(QWidget):
                 item = self.roles_table.item(row, ROLE_TO_COLUMN[role])
                 item.setCheckState(Qt.Unchecked)
         self.roles_table.blockSignals(False)
+        self._update_delete_button_state()
         self._emit_kinematics_refresh()
 
     @staticmethod
@@ -1088,6 +1124,7 @@ class ControlPanel(QWidget):
 
         self._editing_iloc = iloc
         self._loaded_event_id = self._event_field_str(event, "event_id")
+        self._update_delete_button_state()
 
         self._fill_timing_from_event(event, seek_frame)
 
