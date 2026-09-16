@@ -72,6 +72,7 @@ class ControlPanel(QWidget):
         self._loaded_event_id: str = ""
         self._tracking_service: TrackingService | None = None
         self._id_mapping: dict[str, str] = {}
+        self._show_tracking_overlay = True
         self._id_images_dir: Path | None = None
         self._id_image_index: dict[str, Path] = {}
         self._id_photo_thumb_height = 96
@@ -184,6 +185,11 @@ class ControlPanel(QWidget):
         self._tracking_service = tracking if tracking is not None and tracking.is_loaded else None
         self._id_mapping = dict(id_mapping or {})
         self.kinematics_widget.set_tracking(self._tracking_service, id_mapping=self._id_mapping)
+        self._refresh_zoom_preview()
+
+    def set_show_tracking_overlay(self, visible: bool) -> None:
+        """Mirror the video panel “Show tracking” checkbox for the zoom preview."""
+        self._show_tracking_overlay = bool(visible)
         self._refresh_zoom_preview()
 
     def set_id_images_dir(self, path: str | Path | None) -> None:
@@ -771,6 +777,8 @@ class ControlPanel(QWidget):
     def _paint_tracking_on_zoom(
         self, pixmap: QPixmap, crop_x1: int, crop_y1: int, crop_w: int, crop_h: int
     ) -> None:
+        if not self._show_tracking_overlay:
+            return
         if self._tracking_service is None or not self._tracking_service.is_loaded:
             return
         if not hasattr(self, "_current_unix"):

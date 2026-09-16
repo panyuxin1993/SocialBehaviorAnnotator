@@ -46,7 +46,7 @@ from app.services.id_mapping_service import (
     nearest_temp_id,
 )
 from app.services.timestamp_service import TimestampService
-from app.services.tracking_service import TrackingService
+from app.services.tracking_service import TrackingService, export_tracking_csv_with_mapped_names
 from app.services.video_service import VideoService
 
 _BATCH_EXPORT_CONFIRM_THRESHOLD = 20
@@ -136,6 +136,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self) -> None:
         self.video_panel.frame_clicked.connect(self._on_frame_clicked)
+        self.video_panel.tracking_toggle.toggled.connect(self.control_panel.set_show_tracking_overlay)
         self.control_panel.request_seek_frame.connect(self._seek_to_frame)
         self.navigator_panel.seek_to_frame.connect(self._seek_to_frame)
         self.navigator_panel.seek_to_datetime.connect(self._seek_to_datetime)
@@ -174,6 +175,10 @@ class MainWindow(QMainWindow):
         reload_mapping_action.triggered.connect(self._reload_id_mapping)
         save_mapping_action = tracking_menu.addAction("Save ID mapping")
         save_mapping_action.triggered.connect(self._save_id_mapping)
+        export_named_tracking_action = tracking_menu.addAction(
+            "Export tracking CSV with mapped names…"
+        )
+        export_named_tracking_action.triggered.connect(self._export_tracking_with_mapped_names)
 
         annotation_menu = self.menuBar().addMenu("Annotation")
         edit_types_action = annotation_menu.addAction("Event types…")
@@ -372,6 +377,7 @@ class MainWindow(QMainWindow):
             self.tracking_service,
             id_mapping=self.id_mapping_service.mapping,
         )
+        self.control_panel.set_show_tracking_overlay(self.video_panel.tracking_toggle.isChecked())
         self.control_panel.refresh_kinematics()
 
     def _load_id_mapping_for_tracking(self, tracking_path: str | Path) -> None:
@@ -545,6 +551,58 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Save ID mapping failed", str(exc))
             self.control_panel.append_log(f"ERROR: ID mapping save — {exc}")
+
+    def _export_tracking_with_mapped_names(self) -> None:
+        if self.tracking_service.source_path is None:
+            QMessageBox.warning(
+                self,
+                "Export tracking",
+                "Load a tracking CSV first.",
+            )
+            return
+        if not self.id_mapping_service.mapping:
+            QMessageBox.warning(
+                self,
+                "Export tracking",
+                "ID mapping is empty.\nMap temporary IDs first (Tracking → Map IDs…).",
+            )
+            return
+
+        src = self.tracking_service.source_path
+        default_path = src.with_name(f"{src.stem}_named{src.suffix}")
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export tracking CSV with mapped names",
+            str(default_path),
+            "CSV files (*.csv);;All Files (*)",
+        )
+        if not path:
+            return
+        try:
+            dest, renamed = export_tracking_csv_with_mapped_names(
+                src,
+                path,
+                self.id_mapping_service.mapping,
+            )
+            unmapped = [
+                sid
+                for sid in self.tracking_service.subjects
+                if sid not in self.id_mapping_service.mapping
+            ]
+            msg = (
+                f"Exported mapped tracking CSV: {dest} "
+                f"({renamed} subject{'s' if renamed != 1 else ''} renamed)"
+            )
+            if unmapped:
+                msg += f"; kept temp IDs for: {', '.join(unmapped[:12])}"
+                if len(unmapped) > 12:
+                    msg += "…"
+            self.control_panel.append_log(msg)
+            self.statusBar().showMessage("Mapped tracking CSV exported.", 4000)
+            QMessageBox.information(self, "Export complete", msg)
+        except Exception as exc:
+            QMessageBox.warning(self, "Export tracking failed", str(exc))
+            self.control_panel.append_log(f"ERROR: mapped tracking export — {exc}")
 
     def _on_frame_clicked(self, x: float, y: float) -> None:
         # Always keep zoom preview updated.

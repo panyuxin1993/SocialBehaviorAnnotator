@@ -53,7 +53,7 @@ class TrackingService:
     Supports columns like:
     - ``{temp_id}_center_x`` / ``{temp_id}_center_y``
     - ``{temp_id}_{bodypart}_x`` / ``{temp_id}_{bodypart}_y`` (e.g. ``kp0``, ``kp1``)
-    - optional ``{temp_id}_area`` / ``{temp_id}_perimeter``
+    - optional ``{temp_id}_area`` / ``{temp_id}_perimetuer``
     """
 
     def __init__(self) -> None:
@@ -272,6 +272,96 @@ def _primary_xy(keypoints: dict[str, tuple[float, float]]) -> tuple[float, float
             return keypoints[name]
     first = sorted(keypoints.keys(), key=str.lower)[0]
     return keypoints[first]
+
+
+def rewrite_tracking_columns_with_mapping(
+    columns: list[str],
+    mapping: dict[str, str],
+) -> tuple[list[str], int]:
+    """Rename ``{temp_id}_*`` columns using ``mapping`` (temp_id → animal name).
+
+    Returns ``(new_columns, renamed_subject_count)``. Unmapped subjects keep their IDs.
+    """
+    cleaned = {
+        str(temp).strip(): str(animal).strip()
+        for temp, animal in mapping.items()
+        if str(temp).strip() and str(animal).strip()
+    }
+    if not cleaned:
+        return list(columns), 0
+
+    # Longest temp IDs first so prefixes like ``obj`` vs ``obj1`` do not collide.
+    temps = sorted(cleaned.keys(), key=lambda t: (-len(t), t.lower()))
+    renamed_subjects: set[str] = set()
+    new_columns: list[str] = []
+
+    for col in columns:
+        replaced = False
+        for temp_id in temps:
+            animal = cleaned[temp_id]
+            prefix = f"{temp_id}_"
+            if col == temp_id:
+                new_columns.append(animal)
+                renamed_subjects.add(temp_id)
+                replaced = True
+                break
+            if col.startswith(prefix):
+                new_columns.append(f"{animal}_{col[len(prefix):]}")
+                renamed_subjects.add(temp_id)
+                replaced = True
+                break
+        if not replaced:
+            new_columns.append(col)
+
+    # Detect collisions after rename (two temps mapping to same animal would collide,
+    # but 1:1 mapping already prevents that; still guard against existing name columns).
+    seen: dict[str, int] = {}
+    for name in new_columns:
+        seen[name] = seen.get(name, 0) + 1
+    dupes = [name for name, count in seen.items() if count > 1]
+    if dupes:
+        raise ValueError(
+            "Renamed tracking columns collide: "
+            + ", ".join(sorted(dupes)[:8])
+            + ("" if len(dupes) <= 8 else "…")
+        )
+
+    return new_columns, len(renamed_subjects)
+
+
+def export_tracking_csv_with_mapped_names(
+    source_path: str | Path,
+    dest_path: str | Path,
+    mapping: dict[str, str],
+) -> tuple[Path, int]:
+    """Write a tracking CSV copy with temp IDs renamed to mapped animal names.
+
+    Returns ``(dest_path, renamed_subject_count)``.
+    """
+    src = Path(source_path)
+    dst = Path(dest_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Tracking file not found: {src}")
+    if not mapping:
+        raise ValueError("ID mapping is empty — map at least one temporary ID first.")
+
+    df = pd.read_csv(src, encoding="utf-8-sig")
+    if df.empty:
+        raise ValueError(f"Tracking file is empty: {src}")
+
+    columns = [str(c).strip() for c in df.columns]
+    new_columns, renamed = rewrite_tracking_columns_with_mapping(columns, mapping)
+    if renamed == 0:
+        raise ValueError(
+            "No tracking columns matched mapped temporary IDs. "
+            "Check that id_mapping keys match subject prefixes in the CSV."
+        )
+
+    out = df.copy()
+    out.columns = new_columns
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    out.to_csv(dst, index=False, encoding="utf-8-sig")
+    return dst, renamed
 
 
 def _pick_column(columns: list[str], candidates: tuple[str, ...]) -> str | None:

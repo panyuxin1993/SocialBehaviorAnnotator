@@ -13,7 +13,7 @@ Per-frame animal poses for overlay on video. Columns may use centers and/or keyp
 
 `bodypart` can be `center`, `kp0`, `kp1`, etc. Primary pose for kinematics prefers `center` when available.
 
-Load via **Tracking → Load tracking CSV…**, or optionally from **File → Open project inputs**. Use **Tracking → Map IDs…** to link temporary tracking IDs to annotation animal names (saved as `{tracking_stem}.id_mapping.json`). Use the **Show tracking** checkbox on the video panel to toggle the overlay.
+Load via **Tracking → Load tracking CSV…**, or optionally from **File → Open project inputs**. Use **Tracking → Map IDs…** to link temporary tracking IDs to annotation animal names (saved as `{tracking_stem}.id_mapping.json`). After mapping, **Tracking → Export tracking CSV with mapped names…** writes a copy of the tracking CSV with temp ID prefixes replaced by animal names (default `{stem}_named.csv`). Use the **Show tracking** checkbox on the video panel to toggle the overlay.
 
 ## `behavior_event_df.csv`
 
