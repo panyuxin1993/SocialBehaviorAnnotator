@@ -13,11 +13,14 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSlider,
+    QSplitter,
     QVBoxLayout,
     QWidget,
 )
 
+from app.gui.ephys_raster_widget import EphysRasterPanel
 from app.gui.ethogram_widget import EthogramWidget
 
 
@@ -96,11 +99,21 @@ class NavigatorPanel(QWidget):
         self.ethogram_window_spin.setDecimals(1)
         self.ethogram_window_spin.setSingleStep(5.0)
         self.ethogram_window_spin.setToolTip(
-            "Half-width of the ethogram time window in seconds (each side of the playhead)."
+            "Half-width of the ethogram time window in seconds (each side of the playhead). "
+            "The window can extend to the annotation file; time outside the video is gray."
         )
         self.ethogram_window_spin.setValue(self.ethogram.window_radius_seconds)
         self.ethogram_window_spin.valueChanged.connect(self.ethogram.set_window_radius_seconds)
         etho_row.addWidget(self.ethogram_window_spin)
+        etho_row.addSpacing(12)
+        self.compare_caption = QLabel("")
+        self.compare_caption.setVisible(False)
+        self.compare_caption.setToolTip(
+            "Upper half of each animal row is the first annotation set; "
+            "lower half is the comparison file."
+        )
+        etho_row.addWidget(self.compare_caption)
+        self.ethogram.comparison_changed.connect(self._on_comparison_changed)
         etho_row.addSpacing(12)
         etho_row.addWidget(QLabel("Legend"))
         self._legend_scroll = QScrollArea()
@@ -118,9 +131,21 @@ class NavigatorPanel(QWidget):
         self.ethogram.legend_items_changed.connect(self._populate_ethogram_legend)
         self.ethogram.refresh_legend()
 
+        self.ephys_raster = EphysRasterPanel()
+        self.ephys_raster.hide()
+        self.ephys_raster.inset_changed.connect(self.ethogram.set_right_inset)
+
+        self._time_splitter = QSplitter(Qt.Vertical)
+        self._time_splitter.setChildrenCollapsible(False)
+        self._time_splitter.addWidget(self.ethogram)
+        self._time_splitter.addWidget(self.ephys_raster)
+        self._time_splitter.setStretchFactor(0, 1)
+        self._time_splitter.setStretchFactor(1, 1)
+        self._time_splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
         layout.addLayout(top_row)
         layout.addLayout(etho_row)
-        layout.addWidget(self.ethogram)
+        layout.addWidget(self._time_splitter, stretch=1)
 
         prev_frame_shortcut = QShortcut(QKeySequence(Qt.Modifier.CTRL | Qt.Key.Key_Left), self)
         prev_frame_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
@@ -129,6 +154,26 @@ class NavigatorPanel(QWidget):
         next_frame_shortcut = QShortcut(QKeySequence(Qt.Modifier.CTRL | Qt.Key.Key_Right), self)
         next_frame_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         next_frame_shortcut.activated.connect(lambda: self.step_frame(1))
+
+    def set_ephys_visible(self, visible: bool) -> None:
+        """Show or hide the raster under the ethogram and keep their time axes aligned."""
+        visible = bool(visible)
+        self.ephys_raster.setVisible(visible)
+        self.ethogram.set_match_ephys_gutter(visible)
+        if visible:
+            height = max(self._time_splitter.height(), 2)
+            self._time_splitter.setSizes([height // 2, height // 2])
+            self.ephys_raster.sync_inset()
+        else:
+            self.ethogram.set_right_inset(0)
+
+    def _on_comparison_changed(self, top: str, bottom: str) -> None:
+        if not top and not bottom:
+            self.compare_caption.clear()
+            self.compare_caption.setVisible(False)
+            return
+        self.compare_caption.setText(f"Top: {top}  ·  Bottom: {bottom}")
+        self.compare_caption.setVisible(True)
 
     def step_frame(self, delta: int) -> None:
         """Seek one frame backward (delta=-1) or forward (delta=1)."""

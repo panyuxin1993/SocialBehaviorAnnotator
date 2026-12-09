@@ -46,6 +46,8 @@ from app.services.tracking_service import TrackingService
 
 
 ROLE_TO_COLUMN = {role: idx for idx, role in enumerate(ROLE_COLUMNS)}
+# Animal role tables stay tall enough to show this many rats without scrolling.
+_VISIBLE_ANIMAL_ROWS = 12
 
 class ControlPanel(QWidget):
     request_seek_frame = Signal(int)
@@ -85,6 +87,8 @@ class ControlPanel(QWidget):
 
     def showEvent(self, event: QShowEvent) -> None:  # type: ignore[override]
         super().showEvent(event)
+        if hasattr(self, "roles_table"):
+            self._fit_animal_list_height()
         if hasattr(self, "id_photos_scroll"):
             self._update_id_photos_container_geometry()
 
@@ -290,6 +294,7 @@ class ControlPanel(QWidget):
         self.event_type_combo.view().setMinimumWidth(280)
         self.event_type_combo.currentTextChanged.connect(self._emit_kinematics_refresh)
         self.event_type_combo.currentTextChanged.connect(self._update_role_table_hint)
+        self._fit_event_type_combo_popup()
         layout.addRow("Event type", self.event_type_combo)
 
         self.start_time_edit = QLineEdit()
@@ -302,6 +307,10 @@ class ControlPanel(QWidget):
 
         layout.addRow(self.btn_set_start, self.start_time_edit)
         layout.addRow(self.btn_set_end, self.end_time_edit)
+
+        self.duration_label = QLabel("—")
+        self.duration_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addRow("Duration (s)", self.duration_label)
 
         self.event_location_combo = QComboBox()
         self.event_location_combo.addItems(["left", "right", "door"])
@@ -390,6 +399,15 @@ class ControlPanel(QWidget):
         else:
             self._roles_table_group.setTitle("Animal roles")
 
+    def _fit_event_type_combo_popup(self) -> None:
+        """Size the event-type popup so every option is visible at once."""
+        combo = self.event_type_combo
+        n = max(combo.count(), 1)
+        combo.setMaxVisibleItems(n)
+        completer = combo.completer()
+        if completer is not None:
+            completer.setMaxVisibleItems(n)
+
     def _event_type_combo_index(self, label: str) -> int:
         target = label.strip().casefold()
         for i in range(self.event_type_combo.count()):
@@ -425,6 +443,7 @@ class ControlPanel(QWidget):
         for _abbr, type_name, _hx, _environmental in cleaned:
             self.event_type_combo.addItem(type_name)
         self.event_type_combo.blockSignals(False)
+        self._fit_event_type_combo_popup()
         self._update_role_table_hint()
 
     def _build_role_table_group(self) -> QGroupBox:
@@ -447,7 +466,6 @@ class ControlPanel(QWidget):
         # Scrollable role columns.
         self.roles_table = QTableWidget(0, len(ROLE_COLUMNS))
         self.roles_table.setHorizontalHeaderLabels(ROLE_COLUMNS)
-        self.roles_table.setMinimumHeight(320)
         self.roles_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
         self.roles_table.horizontalHeader().setStretchLastSection(False)
         self.roles_table.verticalHeader().setVisible(False)
@@ -457,7 +475,24 @@ class ControlPanel(QWidget):
 
         layout.addWidget(self.name_table)
         layout.addWidget(self.roles_table, stretch=1)
+        self._fit_animal_list_height()
         return group
+
+    def _fit_animal_list_height(self) -> None:
+        """Keep the name and role tables tall enough for ``_VISIBLE_ANIMAL_ROWS`` rats."""
+        table = self.roles_table
+        row_h = table.verticalHeader().defaultSectionSize()
+        if table.rowCount() > 0:
+            row_h = max(row_h, table.rowHeight(0))
+        header_h = table.horizontalHeader().sizeHint().height()
+        if table.horizontalHeader().height() > header_h:
+            header_h = table.horizontalHeader().height()
+        frame = table.frameWidth() * 2
+        # Role columns usually overflow, so reserve the horizontal bar or it covers the last row.
+        scrollbar_h = table.horizontalScrollBar().sizeHint().height()
+        height = header_h + row_h * _VISIBLE_ANIMAL_ROWS + frame + scrollbar_h
+        self.name_table.setMinimumHeight(height)
+        self.roles_table.setMinimumHeight(height)
 
     def _build_notes_group(self) -> QGroupBox:
         group = QGroupBox("Other notes")
@@ -522,6 +557,7 @@ class ControlPanel(QWidget):
         self.name_table.setFixedWidth(max(60, fitted_width))
         self.name_table.blockSignals(False)
         self.roles_table.blockSignals(False)
+        self._fit_animal_list_height()
         self._select_default_animal_row()
         self._schedule_id_demo_refresh()
         self._emit_kinematics_refresh()
@@ -934,6 +970,7 @@ class ControlPanel(QWidget):
         self.start_time_edit.setText(
             f"{self._current_dt} ({self._current_unix:.6f}) frame={self.start_frame}"
         )
+        self._update_event_duration_label()
         self._emit_kinematics_refresh()
 
     def _set_end_time_from_current(self) -> None:
@@ -947,7 +984,15 @@ class ControlPanel(QWidget):
         self.end_time_edit.setText(
             f"{self._current_dt} ({self._current_unix:.6f}) frame={self.end_frame}"
         )
+        self._update_event_duration_label()
         self._emit_kinematics_refresh()
+
+    def _update_event_duration_label(self) -> None:
+        if self.start_unix is None or self.end_unix is None:
+            self.duration_label.setText("—")
+            return
+        duration_s = self.end_unix - self.start_unix
+        self.duration_label.setText(f"{duration_s:.3f}")
 
     def _submit_event(self) -> None:
         if self.btn_mode_modify.isChecked() and self._editing_iloc is None:
@@ -1025,8 +1070,9 @@ class ControlPanel(QWidget):
         self.end_ts_raw = ""
         self.start_time_edit.clear()
         self.end_time_edit.clear()
+        self._update_event_duration_label()
         self.notes_edit.clear()
-        self.event_location_combo.setCurrentIndex(0)
+        # Keep event type and location from the last annotated event.
         self.roles_table.blockSignals(True)
         for row in range(self.roles_table.rowCount()):
             for role in ROLE_COLUMNS:
@@ -1098,6 +1144,7 @@ class ControlPanel(QWidget):
             self.end_unix = None
             self.end_frame = None
             self.end_time_edit.clear()
+        self._update_event_duration_label()
         self._emit_kinematics_refresh()
 
     def _apply_role_columns_from_event(self, event: dict) -> None:
@@ -1143,6 +1190,7 @@ class ControlPanel(QWidget):
             if idx < 0:
                 self.event_type_combo.addItem(combo_label)
                 self._event_type_specs.append(("", event_type, fallback_event_type_hex(event_type), False))
+                self._fit_event_type_combo_popup()
                 idx = self._event_type_combo_index(combo_label)
             self.event_type_combo.setCurrentIndex(idx)
         self._update_role_table_hint()

@@ -72,19 +72,19 @@ class TableStore:
             os.fsync(handle.fileno())
 
     def _load_xlsx(self, path: Path) -> tuple[pd.DataFrame, list[str], str]:
-        xls = pd.ExcelFile(path)
-        names, id_images_dir = self._metadata_from_sheet(xls)
-        sheets_to_load = self._sheets_to_load(xls)
+        with pd.ExcelFile(path) as xls:
+            names, id_images_dir = self._metadata_from_sheet(xls)
+            sheets_to_load = self._sheets_to_load(xls)
 
-        frames: list[pd.DataFrame] = []
-        for sheet in sheets_to_load:
-            part = self._normalize(xls.parse(sheet))
-            if part.empty and not self._sheet_has_annotation_headers(xls, sheet):
-                continue
-            date_str = self._date_from_sheet_name(sheet)
-            if date_str:
-                part = self._fill_date_column(part, date_str)
-            frames.append(part)
+            frames: list[pd.DataFrame] = []
+            for sheet in sheets_to_load:
+                part = self._normalize(xls.parse(sheet))
+                if part.empty and not self._sheet_has_annotation_headers(xls, sheet):
+                    continue
+                date_str = self._date_from_sheet_name(sheet)
+                if date_str:
+                    part = self._fill_date_column(part, date_str)
+                frames.append(part)
 
         if frames:
             df = pd.concat(frames, ignore_index=True)

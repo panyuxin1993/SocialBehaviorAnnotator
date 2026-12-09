@@ -117,6 +117,11 @@ Keyboard shortcuts (when focus is not in a text/table/spin input):
   - enables frame-file based seeking
 - **Save annotations**
   - writes annotation table to disk
+- **Import behavior events…**
+  - reads another `.csv` or `.xlsx` annotation table and appends events that are not already in the current file
+  - before the file chooser, set how many seconds apart the start times and the end times may be and still count as the same event (saved for the next import). Initiator and victims must still match; name order and capitalization do not matter
+  - when some events are already in the annotation, choose **Import only new events** to add the rest and leave the matches out
+  - before saving, checks that no rat is the initiator of more than one overlapping event; if that happens, the file is not saved unless you choose **Save anyway** or **Import only new events**
 
 ---
 
