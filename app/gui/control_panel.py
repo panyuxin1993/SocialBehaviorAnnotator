@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QFont, QImage, QImageReader, QPainter, QPen, Q
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QFormLayout,
     QGridLayout,
@@ -24,6 +25,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QTabWidget,
     QTableWidget,
@@ -126,6 +128,7 @@ class ControlPanel(QWidget):
         content_layout.addWidget(self._build_mode_group())
         content_layout.addWidget(self._build_timing_group())
         content_layout.addWidget(self._build_role_table_group())
+        content_layout.addWidget(self._build_ambiguity_checks())
         content_layout.addWidget(self._build_notes_group())
         content_layout.addWidget(self._build_submit_row())
         content_layout.addStretch(1)
@@ -150,9 +153,24 @@ class ControlPanel(QWidget):
         zoom_row = QHBoxLayout()
         zoom_row.addWidget(QLabel("Zoom factor"))
         zoom_row.addWidget(self.zoom_factor)
+        zoom_row.addStretch(1)
+        self.zoom_brightness = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_brightness.setRange(0, 1000)
+        self.zoom_brightness.setValue(100)
+        self.zoom_brightness.setToolTip(
+            "Brightness of the zoom preview. 100% is the original frame."
+        )
+        self.zoom_brightness.valueChanged.connect(self._on_zoom_brightness_changed)
+        self.zoom_brightness_label = QLabel("100%")
+        self.zoom_brightness_label.setMinimumWidth(40)
+        brightness_row = QHBoxLayout()
+        brightness_row.addWidget(QLabel("Brightness"))
+        brightness_row.addWidget(self.zoom_brightness, stretch=1)
+        brightness_row.addWidget(self.zoom_brightness_label)
         self.zoom_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         zoom_layout.addWidget(self.zoom_label, stretch=1)
         zoom_layout.addLayout(zoom_row, stretch=0)
+        zoom_layout.addLayout(brightness_row, stretch=0)
 
         zoom_layout.addWidget(QLabel("ID photos"), stretch=0)
         zoom_layout.addWidget(self._build_id_photos_strip(), stretch=0)
@@ -494,6 +512,30 @@ class ControlPanel(QWidget):
         self.name_table.setMinimumHeight(height)
         self.roles_table.setMinimumHeight(height)
 
+    def _build_ambiguity_checks(self) -> QWidget:
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+
+        self.ambiguous_event_type_checkbox = QCheckBox("Event type ambiguous?")
+        self.ambiguous_event_type_checkbox.setToolTip(
+            "Writes ambiguous_event_type: TRUE when checked, otherwise FALSE."
+        )
+        self.ambiguous_initiation_checkbox = QCheckBox("Initiation role ambiguous?")
+        self.ambiguous_initiation_checkbox.setToolTip(
+            "Writes ambiguous_initiation_role: TRUE when checked, otherwise FALSE."
+        )
+        self.ambiguous_outcome_checkbox = QCheckBox("Outcome role ambiguous?")
+        self.ambiguous_outcome_checkbox.setToolTip(
+            "Writes ambiguous_outcome_role: TRUE when checked. "
+            "Otherwise FALSE if a winner or loser is assigned, or blank if neither is."
+        )
+        layout.addWidget(self.ambiguous_event_type_checkbox)
+        layout.addWidget(self.ambiguous_initiation_checkbox)
+        layout.addWidget(self.ambiguous_outcome_checkbox)
+        return container
+
     def _build_notes_group(self) -> QGroupBox:
         group = QGroupBox("Other notes")
         layout = QVBoxLayout(group)
@@ -788,6 +830,7 @@ class ControlPanel(QWidget):
         crop = frame[y1:y2, x1:x2]
         if crop.size == 0:
             return
+        crop = self._apply_zoom_brightness(crop)
         # Numpy views from slicing are often non-contiguous; QImage requires contiguous buffer.
         crop_contiguous = np.ascontiguousarray(crop)
         bytes_per_line = int(crop_contiguous.strides[0])
@@ -893,6 +936,18 @@ class ControlPanel(QWidget):
         self._current_unix = unix_value
         self._current_ts_raw = ts_raw
         self._refresh_zoom_preview()
+
+    def _on_zoom_brightness_changed(self, value: int) -> None:
+        self.zoom_brightness_label.setText(f"{int(value)}%")
+        self._refresh_zoom_preview()
+
+    def _apply_zoom_brightness(self, crop: np.ndarray) -> np.ndarray:
+        """Scale zoom-crop pixels; leave the source frame unchanged."""
+        percent = int(self.zoom_brightness.value())
+        if percent == 100:
+            return crop
+        scaled = np.clip(crop.astype(np.float32) * (percent / 100.0), 0, 255)
+        return scaled.astype(np.uint8)
 
     def _refresh_zoom_preview(self) -> None:
         center = self._zoom_center or self._tracking_zoom_center()
@@ -1049,6 +1104,9 @@ class ControlPanel(QWidget):
             end_ts_raw=self.end_ts_raw,
             event_location=self.event_location_combo.currentText().strip() or "left",
             notes=self.notes_edit.toPlainText().strip(),
+            ambiguous_event_type=self.ambiguous_event_type_checkbox.isChecked(),
+            ambiguous_initiation_role=self.ambiguous_initiation_checkbox.isChecked(),
+            ambiguous_outcome_role=self.ambiguous_outcome_checkbox.isChecked(),
             animals=animals,
             editing_iloc=editing_iloc,
         )
@@ -1072,6 +1130,9 @@ class ControlPanel(QWidget):
         self.end_time_edit.clear()
         self._update_event_duration_label()
         self.notes_edit.clear()
+        self.ambiguous_event_type_checkbox.setChecked(False)
+        self.ambiguous_initiation_checkbox.setChecked(False)
+        self.ambiguous_outcome_checkbox.setChecked(False)
         # Keep event type and location from the last annotated event.
         self.roles_table.blockSignals(True)
         for row in range(self.roles_table.rowCount()):
@@ -1195,6 +1256,15 @@ class ControlPanel(QWidget):
             self.event_type_combo.setCurrentIndex(idx)
         self._update_role_table_hint()
         self.notes_edit.setText(str(event.get("other_notes", "")))
+        self.ambiguous_event_type_checkbox.setChecked(
+            self._event_field_str(event, "ambiguous_event_type").lower() == "true"
+        )
+        self.ambiguous_initiation_checkbox.setChecked(
+            self._event_field_str(event, "ambiguous_initiation_role").lower() == "true"
+        )
+        self.ambiguous_outcome_checkbox.setChecked(
+            self._event_field_str(event, "ambiguous_outcome_role").lower() == "true"
+        )
 
         self._apply_role_columns_from_event(event)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import bisect
 import math
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
@@ -23,6 +24,21 @@ PLOT_MARGIN = 6
 # Time the loaded video does not cover. Darker than the in-video night (white) and day (218) bands.
 OUTSIDE_VIDEO_BG = QColor(176, 176, 176)
 OUTSIDE_VIDEO_BG_BOTTOM = QColor(158, 158, 158)
+
+
+@dataclass(frozen=True)
+class _CachedEthogramEvent:
+    """Drawable event geometry, computed once when annotations or mapping change."""
+
+    start_f: int
+    end_f: int
+    event_type: str
+    type_key: str
+    base_color: QColor
+    initiators: frozenset[str]
+    victims: frozenset[str]
+    is_environmental: bool
+    half: str
 
 
 def plot_gutter(inner_width: int, has_labels: bool) -> tuple[int, int, int]:
@@ -83,6 +99,13 @@ class EthogramWidget(QWidget):
         self._domain_lo: int = 0
         self._domain_hi: int = 0
         self._domain_ready: bool = False
+        #: Unique primary / comparison events with axis frames already resolved.
+        self._cached_events: list[_CachedEthogramEvent] = []
+        self._cached_compare_events: list[_CachedEthogramEvent] = []
+        #: Min/max axis frames from every parseable annotation, including duplicates.
+        self._annotation_frame_lo: int | None = None
+        self._annotation_frame_hi: int | None = None
+        self._event_geometry_ready: bool = False
 
     @staticmethod
     def _color_hex(c: QColor) -> str:
@@ -150,6 +173,7 @@ class EthogramWidget(QWidget):
         """Update colors only (e.g. after Event types…); rebuilds the timeline raster."""
         self.set_type_color_overrides(mapping)
         self._timeline_cache = None
+        self._invalidate_event_geometry()
         self._emit_legend_items()
         self.update()
         self.repaint()
@@ -175,6 +199,7 @@ class EthogramWidget(QWidget):
         self.video_timestamps = video_timestamps or []
         self._ts_prefix = []
         self._domain_ready = False
+        self._invalidate_event_geometry()
         self.animal_names = list(animal_names or [])
         if fps is not None and fps > 0:
             self._video_fps = float(fps)
@@ -208,6 +233,7 @@ class EthogramWidget(QWidget):
         self.compare_bottom_label = (bottom_label or "").strip() or "Pred"
         self._domain_ready = False
         self._timeline_cache = None
+        self._invalidate_event_geometry()
         self._apply_min_height()
         self._emit_legend_items()
         self.comparison_changed.emit(self.compare_top_label, self.compare_bottom_label)
@@ -222,6 +248,7 @@ class EthogramWidget(QWidget):
         self.compare_bottom_label = ""
         self._domain_ready = False
         self._timeline_cache = None
+        self._invalidate_event_geometry()
         self._apply_min_height()
         self._emit_legend_items()
         self.comparison_changed.emit("", "")
@@ -297,6 +324,7 @@ class EthogramWidget(QWidget):
     def set_environmental_types(self, keys: set[str] | None) -> None:
         self._environmental_types = {str(k).strip().lower() for k in (keys or set()) if str(k).strip()}
         self._timeline_cache = None
+        self._invalidate_event_geometry()
 
     def _event_type_key(self, row) -> str:
         return str(row.get("type", row.get("event_type", ""))).strip().lower()
@@ -355,9 +383,11 @@ class EthogramWidget(QWidget):
         if n >= 2 and len(self._ts_prefix) != n:
             self._ts_prefix = [float(ts[i]) for i in range(n)]
             self._domain_ready = False
+            self._invalidate_event_geometry()
         elif n < 2 and self._ts_prefix:
             self._ts_prefix = []
             self._domain_ready = False
+            self._invalidate_event_geometry()
         return self._ts_prefix
 
     def _timestamp_fps(self) -> float | None:
@@ -410,24 +440,21 @@ class EthogramWidget(QWidget):
             return max(0, bisect.bisect_right(arr, unix) - 1)
         return min(last, max(0, bisect.bisect_left(arr, unix)))
 
+    def _invalidate_event_geometry(self) -> None:
+        self._event_geometry_ready = False
+        self._cached_events = []
+        self._cached_compare_events = []
+        self._annotation_frame_lo = None
+        self._annotation_frame_hi = None
+
     def _annotation_axis_frames(self) -> list[int]:
         """Axis frames of every parseable annotation start and end, including comparison."""
+        self._ensure_event_geometry()
         frames: list[int] = []
-        tables: list[pd.DataFrame] = [self.events]
-        if self.compare_events is not None:
-            tables.append(self.compare_events)
-        for df in tables:
-            if df is None or df.empty:
-                continue
-            for _, row in df.iterrows():
-                date_value = row.get("date", None)
-                for column in ("start_time", "end_time"):
-                    unix = self._unix_from_datetime_cells(date_value, row.get(column, None))
-                    if unix is None:
-                        continue
-                    frame = self._axis_frame_for_unix(unix)
-                    if frame is not None:
-                        frames.append(int(frame))
+        if self._annotation_frame_lo is not None:
+            frames.append(self._annotation_frame_lo)
+        if self._annotation_frame_hi is not None:
+            frames.append(self._annotation_frame_hi)
         return frames
 
     def _axis_domain(self) -> tuple[int, int]:
@@ -436,10 +463,11 @@ class EthogramWidget(QWidget):
             return self._domain_lo, self._domain_hi
         last = max(0, self.total_frames - 1)
         lo, hi = 0, last
-        frames = self._annotation_axis_frames()
-        if frames:
-            lo = min(lo, min(frames))
-            hi = max(hi, max(frames))
+        self._ensure_event_geometry()
+        if self._annotation_frame_lo is not None:
+            lo = min(lo, self._annotation_frame_lo)
+        if self._annotation_frame_hi is not None:
+            hi = max(hi, self._annotation_frame_hi)
         if hi < lo:
             hi = lo
         self._domain_lo = lo
@@ -485,11 +513,32 @@ class EthogramWidget(QWidget):
         fi = max(0, min(int(frame_index), len(ts) - 1))
         return float(ts[fi])
 
+    @staticmethod
+    def _nearest_timestamp_index(ts: list[float], target_unix: float) -> int:
+        """Nearest index in a sorted timestamp list. Ties keep the earlier frame."""
+        n = len(ts)
+        if n <= 1:
+            return 0
+        i = bisect.bisect_left(ts, target_unix)
+        if i <= 0:
+            return 0
+        if i >= n:
+            return n - 1
+        before = ts[i - 1]
+        after = ts[i]
+        if abs(target_unix - before) <= abs(after - target_unix):
+            return i - 1
+        return i
+
     def _frame_from_unix(self, target_unix: float) -> int | None:
+        arr = self._ensure_ts_prefix()
+        if arr:
+            return self._nearest_timestamp_index(arr, float(target_unix))
         ts = self.video_timestamps
         if not ts:
             return None
-        return int(min(range(len(ts)), key=lambda i: abs(float(ts[i]) - target_unix)))
+        floats = ts if ts and isinstance(ts[0], float) else [float(t) for t in ts]
+        return self._nearest_timestamp_index(floats, float(target_unix))
 
     def _daytime_unix_segments(self, unix_lo: float, unix_hi: float) -> list[tuple[float, float]]:
         """9:00–21:00 America/New_York per calendar day, intersected with [unix_lo, unix_hi]."""
@@ -531,6 +580,72 @@ class EthogramWidget(QWidget):
         if "event_id" in df.columns:
             return df.drop_duplicates(subset=["event_id"])
         return df
+
+    def _note_annotation_frame(self, frame: int) -> None:
+        if self._annotation_frame_lo is None or frame < self._annotation_frame_lo:
+            self._annotation_frame_lo = frame
+        if self._annotation_frame_hi is None or frame > self._annotation_frame_hi:
+            self._annotation_frame_hi = frame
+
+    def _collect_annotation_frames(self, events: pd.DataFrame | None) -> None:
+        """Record min/max axis frames from every parseable start and end."""
+        if events is None or events.empty:
+            return
+        for _, row in events.iterrows():
+            date_value = row.get("date", None)
+            for column in ("start_time", "end_time"):
+                unix = self._unix_from_datetime_cells(date_value, row.get(column, None))
+                if unix is None:
+                    continue
+                frame = self._axis_frame_for_unix(unix)
+                if frame is not None:
+                    self._note_annotation_frame(int(frame))
+
+    def _cached_event_from_row(self, row, half: str) -> _CachedEthogramEvent | None:
+        start_f, end_f = self._event_frame_span(row)
+        if start_f is None or end_f is None:
+            return None
+        event_type = str(row.get("type", row.get("event_type", "other")))
+        return _CachedEthogramEvent(
+            start_f=int(start_f),
+            end_f=int(end_f),
+            event_type=event_type,
+            type_key=self._event_type_key(row),
+            base_color=self._color_for_event_type(event_type),
+            initiators=frozenset(self._names_in_cell(row.get("initiator", ""))),
+            victims=frozenset(self._names_in_cell(row.get("victim", ""))),
+            is_environmental=self._is_environmental_event(row),
+            half=half,
+        )
+
+    def _records_from_events(self, events: pd.DataFrame | None, half: str) -> list[_CachedEthogramEvent]:
+        unique_events = self._unique_events_df(events)
+        if unique_events is None or unique_events.empty:
+            return []
+        records: list[_CachedEthogramEvent] = []
+        for _, row in unique_events.iterrows():
+            record = self._cached_event_from_row(row, half)
+            if record is not None:
+                records.append(record)
+        return records
+
+    def _ensure_event_geometry(self) -> None:
+        """Resolve event axis frames once, until annotations or timestamps change."""
+        if self._event_geometry_ready:
+            return
+        self._ensure_ts_prefix()
+        self._annotation_frame_lo = None
+        self._annotation_frame_hi = None
+        self._collect_annotation_frames(self.events)
+        comparing = self.compare_events is not None
+        if comparing:
+            self._collect_annotation_frames(self.compare_events)
+            self._cached_events = self._records_from_events(self.events, "top")
+            self._cached_compare_events = self._records_from_events(self.compare_events, "bottom")
+        else:
+            self._cached_events = self._records_from_events(self.events, "full")
+            self._cached_compare_events = []
+        self._event_geometry_ready = True
 
     @staticmethod
     def _frame_to_cache_x(
@@ -580,26 +695,24 @@ class EthogramWidget(QWidget):
     ) -> None:
         if events is None:
             return
-        unique_events = self._unique_events_df(events)
-        if unique_events.empty:
+        self._ensure_event_geometry()
+        records = self._cached_compare_events if events is self.compare_events else self._cached_events
+        if not records:
             return
         animals = self.animal_names
         video_last = max(0, int(last_f))
-        for _, row in unique_events.iterrows():
-            start_f, end_f = self._event_frame_span(row)
-            if start_f is None or end_f is None:
-                continue
+        for record in records:
+            start_f, end_f = record.start_f, record.end_f
             # The bitmap covers the video only. The parts past the timestamps are drawn live.
             if end_f < 0 or start_f > video_last:
                 continue
             start_f = max(0, int(start_f))
             end_f = min(video_last, int(end_f))
 
-            event_type = str(row.get("type", row.get("event_type", "other")))
-            base_color = self._color_for_event_type(event_type)
-            initiators = self._names_in_cell(row.get("initiator", ""))
-            victims = self._names_in_cell(row.get("victim", ""))
-            is_environmental = self._is_environmental_event(row)
+            base_color = record.base_color
+            initiators = record.initiators
+            victims = record.victims
+            is_environmental = record.is_environmental
 
             xa = self._frame_to_cache_x(start_f, cache_w, video_last)
             xb = self._frame_to_cache_x(end_f, cache_w, video_last) + 1
@@ -736,20 +849,60 @@ class EthogramWidget(QWidget):
     def _axis_x(frame: int, window_start: int, window_span: int, plot_x0: int, plot_w: int) -> int:
         return int(plot_x0 + (int(frame) - int(window_start)) / max(1, window_span) * plot_w)
 
+    def _outside_video_bands(
+        self,
+        *,
+        window_start: int,
+        window_end: int,
+        window_span: int,
+        video_last: int,
+        plot_x0: int,
+        plot_w: int,
+    ) -> list[tuple[int, int]]:
+        """Pixel x-ranges of the plot that fall before frame 0 or after the last video frame."""
+        bands: list[tuple[int, int]] = []
+        plot_x1 = plot_x0 + plot_w
+        if window_start < 0:
+            x_cut = self._axis_x(0, window_start, window_span, plot_x0, plot_w)
+            width = max(0, min(plot_w, int(x_cut) - plot_x0))
+            if width > 0:
+                bands.append((plot_x0, width))
+        if window_end > video_last:
+            x_cut = self._axis_x(video_last, window_start, window_span, plot_x0, plot_w)
+            x0 = min(plot_x1, max(plot_x0, int(x_cut)))
+            width = plot_x1 - x0
+            if width > 0:
+                bands.append((x0, width))
+        return bands
+
     def _paint_gray_lanes(
         self,
         painter: QPainter,
         lane_rects: list[tuple[int, int]],
         plot_x0: int,
         plot_w: int,
+        *,
+        window_start: int,
+        window_end: int,
+        window_span: int,
+        video_last: int,
     ) -> None:
         """Flat gray lanes for annotation time the video does not cover."""
         comparing = self.compare_events is not None
+        bands = self._outside_video_bands(
+            window_start=window_start,
+            window_end=window_end,
+            window_span=window_span,
+            video_last=video_last,
+            plot_x0=plot_x0,
+            plot_w=plot_w,
+        )
         for y0, rh in lane_rects:
-            painter.fillRect(plot_x0, y0, plot_w, rh, OUTSIDE_VIDEO_BG)
-            if comparing:
-                by, bh = self._lane_band(y0, rh, "bottom")
-                painter.fillRect(plot_x0, by, plot_w, bh, OUTSIDE_VIDEO_BG_BOTTOM)
+            for x0, width in bands:
+                painter.fillRect(x0, y0, width, rh, OUTSIDE_VIDEO_BG)
+                if comparing:
+                    by, bh = self._lane_band(y0, rh, "bottom")
+                    painter.fillRect(x0, by, width, bh, OUTSIDE_VIDEO_BG_BOTTOM)
             painter.setPen(QPen(QColor(0, 0, 0, 50), 1))
             painter.drawRect(plot_x0, y0, max(1, plot_w - 1), max(1, rh - 1))
             if comparing and rh >= 3:
@@ -766,58 +919,46 @@ class EthogramWidget(QWidget):
         plot_w: int,
     ) -> None:
         """Draw annotation bars on the gray region past the first and last video frame."""
+        self._ensure_event_geometry()
         video_last = max(0, self.total_frames - 1)
         span = max(1, window_end - window_start)
-        tables: list[tuple[pd.DataFrame | None, str]] = [(self.events, "full")]
+        records = list(self._cached_events)
         if self.compare_events is not None:
-            tables = [(self.events, "top"), (self.compare_events, "bottom")]
-        for events, half in tables:
-            if events is None:
+            records.extend(self._cached_compare_events)
+        animals = self.animal_names
+        for record in records:
+            start_f, end_f = record.start_f, record.end_f
+            segments: list[tuple[int, int]] = []
+            if start_f < 0:
+                seg_a = max(int(start_f), window_start)
+                seg_b = min(int(end_f), 0, window_end)
+                if seg_b >= seg_a:
+                    segments.append((seg_a, seg_b))
+            if end_f > video_last:
+                seg_a = max(int(start_f), video_last, window_start)
+                seg_b = min(int(end_f), window_end)
+                if seg_b >= seg_a:
+                    segments.append((seg_a, seg_b))
+            if not segments:
                 continue
-            unique_events = self._unique_events_df(events)
-            if unique_events.empty:
-                continue
-            for _, row in unique_events.iterrows():
-                start_f, end_f = self._event_frame_span(row)
-                if start_f is None or end_f is None:
-                    continue
-                segments: list[tuple[int, int]] = []
-                if start_f < 0:
-                    seg_a = max(int(start_f), window_start)
-                    seg_b = min(int(end_f), 0, window_end)
-                    if seg_b >= seg_a:
-                        segments.append((seg_a, seg_b))
-                if end_f > video_last:
-                    seg_a = max(int(start_f), video_last, window_start)
-                    seg_b = min(int(end_f), window_end)
-                    if seg_b >= seg_a:
-                        segments.append((seg_a, seg_b))
-                if not segments:
-                    continue
-                event_type = str(row.get("type", row.get("event_type", "other")))
-                base_color = self._color_for_event_type(event_type)
-                initiators = self._names_in_cell(row.get("initiator", ""))
-                victims = self._names_in_cell(row.get("victim", ""))
-                is_environmental = self._is_environmental_event(row)
-                animals = self.animal_names
-                for seg_a, seg_b in segments:
-                    xa = self._axis_x(seg_a, window_start, span, plot_x0, plot_w)
-                    xb = self._axis_x(seg_b, window_start, span, plot_x0, plot_w) + 1
-                    xa = max(plot_x0, min(plot_x0 + plot_w - 1, xa))
-                    xb = max(xa + 1, min(plot_x0 + plot_w, xb))
-                    patch_w = max(2, xb - xa)
-                    self._fill_event_bar(
-                        painter,
-                        xa,
-                        patch_w,
-                        lane_rects,
-                        half,
-                        base_color,
-                        initiators,
-                        victims,
-                        is_environmental,
-                        animals,
-                    )
+            for seg_a, seg_b in segments:
+                xa = self._axis_x(seg_a, window_start, span, plot_x0, plot_w)
+                xb = self._axis_x(seg_b, window_start, span, plot_x0, plot_w) + 1
+                xa = max(plot_x0, min(plot_x0 + plot_w - 1, xa))
+                xb = max(xa + 1, min(plot_x0 + plot_w, xb))
+                patch_w = max(2, xb - xa)
+                self._fill_event_bar(
+                    painter,
+                    xa,
+                    patch_w,
+                    lane_rects,
+                    record.half,
+                    record.base_color,
+                    record.initiators,
+                    record.victims,
+                    record.is_environmental,
+                    animals,
+                )
 
     def _fill_event_bar(
         self,
@@ -827,8 +968,8 @@ class EthogramWidget(QWidget):
         lane_rects: list[tuple[int, int]],
         half: str,
         base_color: QColor,
-        initiators: set[str],
-        victims: set[str],
+        initiators: set[str] | frozenset[str],
+        victims: set[str] | frozenset[str],
         is_environmental: bool,
         animals: list[str],
     ) -> None:
@@ -931,7 +1072,16 @@ class EthogramWidget(QWidget):
             elif cache_ready:
                 lane_rects = self._scaled_lane_rects(margin, plot_rect_h)
                 painter.fillRect(plot_x0, margin, plot_w, plot_rect_h, QColor(245, 245, 245))
-                self._paint_gray_lanes(painter, lane_rects, plot_x0, plot_w)
+                self._paint_gray_lanes(
+                    painter,
+                    lane_rects,
+                    plot_x0,
+                    plot_w,
+                    window_start=window_start,
+                    window_end=window_end,
+                    window_span=window_span,
+                    video_last=video_last,
+                )
                 vis_lo = max(window_start, 0)
                 vis_hi = min(window_end, video_last)
                 if vis_hi >= vis_lo:

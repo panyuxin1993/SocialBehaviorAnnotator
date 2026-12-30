@@ -6,22 +6,321 @@ from time import perf_counter
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QCheckBox,
     QDoubleSpinBox,
     QFrame,
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
     QSlider,
     QSplitter,
+    QToolButton,
     QVBoxLayout,
     QWidget,
+    QWidgetAction,
 )
 
+from app.config_loader import EventTypeSpec
 from app.gui.ephys_raster_widget import EphysRasterPanel
 from app.gui.ethogram_widget import EthogramWidget
+
+
+def _type_match_keys(abbr: str, full_name: str) -> set[str]:
+    keys: set[str] = set()
+    for token in (abbr, full_name):
+        cleaned = (token or "").strip().lower()
+        if cleaned:
+            keys.add(cleaned)
+    return keys
+
+
+class EventFilterButton(QToolButton):
+    """Toolbar button whose menu is a checklist. All checked means no filter."""
+
+    selection_changed = Signal()
+
+    def __init__(self, noun: str, tooltip: str) -> None:
+        super().__init__()
+        self._noun = noun
+        self._unchecked: set[str] = set()
+        self._signature: tuple[tuple[str, tuple[str, ...]], ...] | None = None
+        self.setText(f"{noun}: all")
+        self.setToolTip(tooltip)
+        self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+
+        self._menu = QMenu(self)
+        self._menu.setMinimumWidth(220)
+        panel = QWidget()
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(8, 8, 8, 8)
+        panel_layout.setSpacing(6)
+
+        button_row = QHBoxLayout()
+        all_btn = QPushButton("All")
+        none_btn = QPushButton("None")
+        all_btn.clicked.connect(lambda: self._set_all(True))
+        none_btn.clicked.connect(lambda: self._set_all(False))
+        button_row.addWidget(all_btn)
+        button_row.addWidget(none_btn)
+        button_row.addStretch(1)
+        panel_layout.addLayout(button_row)
+
+        self._scroll = QScrollArea()
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setMinimumWidth(200)
+        self._scroll.setMaximumHeight(220)
+        self._host = QWidget()
+        self._checks = QVBoxLayout(self._host)
+        self._checks.setContentsMargins(0, 0, 0, 0)
+        self._checks.setSpacing(2)
+        self._scroll.setWidget(self._host)
+        panel_layout.addWidget(self._scroll)
+
+        action = QWidgetAction(self._menu)
+        action.setDefaultWidget(panel)
+        self._menu.addAction(action)
+        self.setMenu(self._menu)
+        self._refresh_caption()
+
+    def set_options(self, options: list[tuple[str, set[str]]]) -> None:
+        """Replace the checklist. ``options`` is ``(label, match keys)``."""
+        normalized: list[tuple[str, frozenset[str]]] = []
+        seen: set[frozenset[str]] = set()
+        for label, keys in options:
+            keyset = frozenset(
+                str(key).strip().lower() for key in keys if str(key).strip()
+            )
+            text = (label or "").strip()
+            if not text or not keyset or keyset in seen:
+                continue
+            seen.add(keyset)
+            normalized.append((text, keyset))
+        signature = tuple((text, tuple(sorted(keyset))) for text, keyset in normalized)
+        if signature == self._signature:
+            return
+        self._signature = signature
+        while self._checks.count():
+            item = self._checks.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        if not normalized:
+            empty = QLabel(f"No {self._noun.lower()} loaded")
+            empty.setStyleSheet("color: #666666;")
+            self._checks.addWidget(empty)
+        for text, keyset in normalized:
+            box = QCheckBox(text)
+            box.setProperty("match_keys", list(keyset))
+            box.setChecked(not keyset.issubset(self._unchecked))
+            box.toggled.connect(self._on_toggled)
+            self._checks.addWidget(box)
+        self._checks.addStretch(1)
+        self._refresh_caption()
+
+    def selected_match_keys(self) -> set[str] | None:
+        """Checked keys, or ``None`` when every option is checked (or there are none)."""
+        boxes = self._checkboxes()
+        if not boxes:
+            return None
+        selected: set[str] = set()
+        checked_count = 0
+        for box in boxes:
+            if not box.isChecked():
+                continue
+            checked_count += 1
+            selected.update(str(key) for key in (box.property("match_keys") or []) if key)
+        if checked_count == len(boxes):
+            return None
+        return selected
+
+    def _checkboxes(self) -> list[QCheckBox]:
+        boxes: list[QCheckBox] = []
+        for index in range(self._checks.count()):
+            widget = self._checks.itemAt(index).widget()
+            if isinstance(widget, QCheckBox):
+                boxes.append(widget)
+        return boxes
+
+    def _on_toggled(self, checked: bool) -> None:
+        box = self.sender()
+        if not isinstance(box, QCheckBox):
+            return
+        keys = {str(key) for key in (box.property("match_keys") or []) if key}
+        if checked:
+            self._unchecked.difference_update(keys)
+        else:
+            self._unchecked.update(keys)
+        self._refresh_caption()
+        self.selection_changed.emit()
+
+    def _set_all(self, checked: bool) -> None:
+        boxes = self._checkboxes()
+        keys: set[str] = set()
+        for box in boxes:
+            keys.update(str(key) for key in (box.property("match_keys") or []) if key)
+        if checked:
+            self._unchecked.difference_update(keys)
+        else:
+            self._unchecked.update(keys)
+        for box in boxes:
+            box.blockSignals(True)
+            box.setChecked(checked)
+            box.blockSignals(False)
+        self._refresh_caption()
+        self.selection_changed.emit()
+
+    def _refresh_caption(self) -> None:
+        boxes = self._checkboxes()
+        total = len(boxes)
+        checked = [box.text() for box in boxes if box.isChecked()]
+        if total == 0:
+            caption = f"{self._noun}: —"
+        elif len(checked) == total:
+            caption = f"{self._noun}: all"
+        elif not checked:
+            caption = f"{self._noun}: none"
+        elif len(checked) == 1:
+            label = checked[0]
+            if len(label) > 18:
+                label = label[:17] + "…"
+            caption = f"{self._noun}: {label}"
+        else:
+            caption = f"{self._noun}: {len(checked)}"
+        self.setText(f"{caption} ▾")
+
+
+class AmbiguousFilterButton(QToolButton):
+    """Checklist of ambiguity flags. Nothing checked means every event is kept."""
+
+    selection_changed = Signal()
+
+    _OPTIONS = (
+        ("Event type", "event_type"),
+        ("Initiation role", "initiation_role"),
+        ("Outcome role", "outcome_role"),
+    )
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setToolTip(
+            "Previous and next visit events marked ambiguous on a checked flag. "
+            "Leave every box unchecked to include all events. "
+            "Check every box to review any ambiguous event."
+        )
+        self.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+
+        self._menu = QMenu(self)
+        self._menu.setMinimumWidth(220)
+        panel = QWidget()
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(8, 8, 8, 8)
+        panel_layout.setSpacing(6)
+
+        button_row = QHBoxLayout()
+        any_btn = QPushButton("Any")
+        off_btn = QPushButton("Off")
+        any_btn.setToolTip("Review events with any ambiguity flag set to TRUE.")
+        off_btn.setToolTip("Include events whether or not they are marked ambiguous.")
+        any_btn.clicked.connect(lambda: self._set_all(True))
+        off_btn.clicked.connect(lambda: self._set_all(False))
+        button_row.addWidget(any_btn)
+        button_row.addWidget(off_btn)
+        button_row.addStretch(1)
+        panel_layout.addLayout(button_row)
+
+        self._boxes: list[QCheckBox] = []
+        for label, key in self._OPTIONS:
+            box = QCheckBox(label)
+            box.setProperty("filter_key", key)
+            box.setChecked(False)
+            box.toggled.connect(self._on_toggled)
+            panel_layout.addWidget(box)
+            self._boxes.append(box)
+
+        action = QWidgetAction(self._menu)
+        action.setDefaultWidget(panel)
+        self._menu.addAction(action)
+        self.setMenu(self._menu)
+        self._refresh_caption()
+
+    def selected_keys(self) -> set[str] | None:
+        """Checked ambiguity keys, or ``None`` when the filter is off."""
+        selected = {
+            str(box.property("filter_key"))
+            for box in self._boxes
+            if box.isChecked() and box.property("filter_key")
+        }
+        if not selected:
+            return None
+        return selected
+
+    def _on_toggled(self, _checked: bool) -> None:
+        self._refresh_caption()
+        self.selection_changed.emit()
+
+    def _set_all(self, checked: bool) -> None:
+        for box in self._boxes:
+            box.blockSignals(True)
+            box.setChecked(checked)
+            box.blockSignals(False)
+        self._refresh_caption()
+        self.selection_changed.emit()
+
+    def _refresh_caption(self) -> None:
+        checked = [box.text() for box in self._boxes if box.isChecked()]
+        if not checked:
+            caption = "Ambiguous: off"
+        elif len(checked) == len(self._boxes):
+            caption = "Ambiguous: any"
+        elif len(checked) == 1:
+            caption = f"Ambiguous: {checked[0]}"
+        else:
+            caption = f"Ambiguous: {len(checked)}"
+        self.setText(f"{caption} ▾")
+
+
+def _event_type_filter_options(
+    specs: list[EventTypeSpec],
+    extra_types: list[str],
+) -> list[tuple[str, set[str]]]:
+    options: list[tuple[str, set[str]]] = []
+    seen: set[str] = set()
+    for spec in specs:
+        if len(spec) == 3:
+            abbr, full, _color = spec  # type: ignore[misc]
+        else:
+            abbr, full, _color, _env = spec
+        full = (full or "").strip()
+        abbr = (abbr or "").strip()
+        if not full and not abbr:
+            continue
+        label = full or abbr
+        if abbr and full and abbr.lower() != full.lower():
+            label = f"{full} ({abbr})"
+        keys = _type_match_keys(abbr, full)
+        if not keys or keys & seen:
+            continue
+        seen.update(keys)
+        options.append((label, keys))
+    for raw in extra_types:
+        token = (raw or "").strip()
+        if not token:
+            continue
+        key = token.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        options.append((token, {key}))
+    return options
 
 
 class NavigatorPanel(QWidget):
@@ -29,6 +328,7 @@ class NavigatorPanel(QWidget):
     seek_to_datetime = Signal(str)
     next_event_requested = Signal()
     previous_event_requested = Signal()
+    navigation_filter_changed = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -72,8 +372,34 @@ class NavigatorPanel(QWidget):
 
         self.previous_btn = QPushButton("Previous event")
         self.next_btn = QPushButton("Next event")
+        self.previous_btn.setToolTip(
+            "Jump to the previous event that matches the animal, type, and ambiguity filters."
+        )
+        self.next_btn.setToolTip(
+            "Jump to the next event that matches the animal, type, and ambiguity filters."
+        )
         self.previous_btn.clicked.connect(self.previous_event_requested.emit)
         self.next_btn.clicked.connect(self.next_event_requested.emit)
+
+        self._animal_filter = EventFilterButton(
+            "Animals",
+            "Previous and next visit events that include a checked animal in any role "
+            "(initiator, victim, and the others). Leave every animal checked to include "
+            "all events, including ones with no animal.",
+        )
+        self._type_filter = EventFilterButton(
+            "Event types",
+            "Previous and next visit events whose type is checked. "
+            "Leave every type checked to include all events.",
+        )
+        self._ambiguous_filter = AmbiguousFilterButton()
+        self._animal_filter.selection_changed.connect(self.navigation_filter_changed.emit)
+        self._type_filter.selection_changed.connect(self.navigation_filter_changed.emit)
+        self._ambiguous_filter.selection_changed.connect(self.navigation_filter_changed.emit)
+        self.nav_match_label = QLabel("")
+        self.nav_match_label.setToolTip(
+            "How many events previous and next can visit with the current filters."
+        )
 
         self.status_label = QLabel("frame: - / -")
 
@@ -83,8 +409,6 @@ class NavigatorPanel(QWidget):
         top_row.addWidget(self.playback_speed_spin)
         top_row.addWidget(self.slider, stretch=2)
         top_row.addWidget(self.jump_input, stretch=1)
-        top_row.addWidget(self.previous_btn)
-        top_row.addWidget(self.next_btn)
         self.playback_status_label = QLabel("actual: - fps")
         self.playback_status_label.setMinimumWidth(110)
         top_row.addWidget(self.playback_status_label)
@@ -143,7 +467,18 @@ class NavigatorPanel(QWidget):
         self._time_splitter.setStretchFactor(1, 1)
         self._time_splitter.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
+        nav_row = QHBoxLayout()
+        nav_row.addWidget(QLabel("Navigate"))
+        nav_row.addWidget(self._animal_filter)
+        nav_row.addWidget(self._type_filter)
+        nav_row.addWidget(self._ambiguous_filter)
+        nav_row.addWidget(self.previous_btn)
+        nav_row.addWidget(self.next_btn)
+        nav_row.addWidget(self.nav_match_label)
+        nav_row.addStretch(1)
+
         layout.addLayout(top_row)
+        layout.addLayout(nav_row)
         layout.addLayout(etho_row)
         layout.addWidget(self._time_splitter, stretch=1)
 
@@ -154,6 +489,42 @@ class NavigatorPanel(QWidget):
         next_frame_shortcut = QShortcut(QKeySequence(Qt.Modifier.CTRL | Qt.Key.Key_Right), self)
         next_frame_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
         next_frame_shortcut.activated.connect(lambda: self.step_frame(1))
+
+    def set_navigation_filters(
+        self,
+        animal_names: list[str],
+        type_specs: list[EventTypeSpec],
+        extra_types: list[str],
+    ) -> None:
+        """Refresh the animal and event-type checklists, keeping the user's checks."""
+        animals: list[tuple[str, set[str]]] = []
+        seen: set[str] = set()
+        for raw in animal_names:
+            name = (raw or "").strip()
+            if not name:
+                continue
+            key = name.casefold()
+            if key in seen:
+                continue
+            seen.add(key)
+            animals.append((name, {key}))
+        self._animal_filter.set_options(animals)
+        self._type_filter.set_options(_event_type_filter_options(type_specs, extra_types))
+
+    def navigation_filters(self) -> tuple[set[str] | None, set[str] | None, set[str] | None]:
+        """``(type_keys, animal_keys, ambiguous_keys)``. ``None`` means that filter is not applied."""
+        return (
+            self._type_filter.selected_match_keys(),
+            self._animal_filter.selected_match_keys(),
+            self._ambiguous_filter.selected_keys(),
+        )
+
+    def set_navigation_match_count(self, count: int | None) -> None:
+        if count is None:
+            self.nav_match_label.clear()
+            return
+        noun = "event" if count == 1 else "events"
+        self.nav_match_label.setText(f"{count} matching {noun}")
 
     def set_ephys_visible(self, visible: bool) -> None:
         """Show or hide the raster under the ethogram and keep their time axes aligned."""

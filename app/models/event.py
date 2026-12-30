@@ -38,6 +38,12 @@ class EventRecord:
     #: Arena / site: ``left``, ``right``, or ``door`` (stored in ``location`` column).
     event_location: str = "left"
     notes: str = ""
+    #: Saved as ``ambiguous_event_type`` (``TRUE`` / ``FALSE``).
+    ambiguous_event_type: bool = False
+    #: Saved as ``ambiguous_initiation_role`` (``TRUE`` / ``FALSE``).
+    ambiguous_initiation_role: bool = False
+    #: Saved as ``ambiguous_outcome_role`` (``TRUE``, ``FALSE``, or blank).
+    ambiguous_outcome_role: bool = False
     animals: list[AnimalRoleSelection] = field(default_factory=list)
     #: When set, ``submit`` updates this dataframe row (positional index) instead of appending.
     editing_iloc: Optional[int] = None

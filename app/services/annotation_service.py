@@ -8,7 +8,7 @@ from uuid import uuid4
 import pandas as pd
 
 from app.models.event import EventRecord
-from app.models.schema import ROLE_COLUMNS
+from app.models.schema import AMBIGUITY_FILTER_COLUMNS, ROLE_COLUMNS, ambiguity_cells, is_true_flag
 from app.services.annotation_datetime import (
     annotation_datetime_to_unix,
     annotation_ts_to_unix,
@@ -26,6 +26,53 @@ __all__ = [
     "format_annotation_time",
     "looks_like_full_datetime",
 ]
+
+
+def _cell_text(value: object) -> str:
+    if value is None:
+        return ""
+    try:
+        if isinstance(value, float) and pd.isna(value):
+            return ""
+        if pd.isna(value):
+            return ""
+    except (TypeError, ValueError):
+        return ""
+    text = str(value).strip()
+    if not text or text.lower() in {"nan", "nat", "none"}:
+        return ""
+    return text
+
+
+def _role_names(row: pd.Series) -> set[str]:
+    names: set[str] = set()
+    for role in ROLE_COLUMNS:
+        try:
+            if role not in row.index:
+                continue
+        except (TypeError, AttributeError):
+            continue
+        cell = _cell_text(row.get(role))
+        if not cell:
+            continue
+        for token in cell.split(","):
+            token = token.strip()
+            if token:
+                names.add(token.casefold())
+    return names
+
+
+def _normalize_key_set(keys: set[str] | None, *, casefold: bool) -> set[str] | None:
+    """``None`` stays unfiltered. An empty set matches nothing."""
+    if keys is None:
+        return None
+    normalized: set[str] = set()
+    for key in keys:
+        text = str(key).strip()
+        if not text:
+            continue
+        normalized.add(text.casefold() if casefold else text.lower())
+    return normalized
 
 
 class AnnotationService:
@@ -86,6 +133,12 @@ class AnnotationService:
                     role_to_animals[role].append(animal.animal_name)
 
         arena = (event.event_location or "left").strip() or "left"
+        event_type_flag, initiation_flag, outcome_flag = ambiguity_cells(
+            event_type_ambiguous=event.ambiguous_event_type,
+            initiation_ambiguous=event.ambiguous_initiation_role,
+            outcome_ambiguous=event.ambiguous_outcome_role,
+            winner_or_loser_assigned=bool(role_to_animals["winner"] or role_to_animals["loser"]),
+        )
 
         row: dict = {
             "event_id": (event.event_id or "").strip(),
@@ -98,6 +151,9 @@ class AnnotationService:
             or annotation_unix_to_ts_nanos(event.end_unix),
             "type": event.event_type,
             "location": arena,
+            "ambiguous_event_type": event_type_flag,
+            "ambiguous_initiation_role": initiation_flag,
+            "ambiguous_outcome_role": outcome_flag,
             "other_notes": event.notes,
         }
         for role in ROLE_COLUMNS:
@@ -217,11 +273,32 @@ class AnnotationService:
         self,
         video_timestamps: list[float] | None = None,
         max_frame_index: int | None = None,
+        *,
+        type_keys: set[str] | None = None,
+        animal_keys: set[str] | None = None,
+        ambiguous_keys: set[str] | None = None,
     ) -> list[tuple[float, int, int, pd.Series]]:
-        """Return ``(start_unix, iloc, start_frame, row)`` sorted by time then table order."""
+        """Return ``(start_unix, iloc, start_frame, row)`` sorted by time then table order.
+
+        ``type_keys``, ``animal_keys``, and ``ambiguous_keys`` of ``None`` keep every
+        event. An empty set matches nothing. Animal keys are case-insensitive and
+        match any role (initiator, victim, and the other role columns). Events with
+        no animal are included only when ``animal_keys`` is ``None``.
+        ``ambiguous_keys`` keeps an event when any selected ambiguity flag is TRUE.
+        """
+        type_keys = _normalize_key_set(type_keys, casefold=False)
+        animal_keys = _normalize_key_set(animal_keys, casefold=True)
+        ambiguous_keys = _normalize_key_set(ambiguous_keys, casefold=False)
         items: list[tuple[float, int, int, pd.Series]] = []
         for iloc in range(len(self.annotations)):
             row = self.annotations.iloc[iloc]
+            if not self._row_matches_navigation_filter(
+                row,
+                type_keys=type_keys,
+                animal_keys=animal_keys,
+                ambiguous_keys=ambiguous_keys,
+            ):
+                continue
             eu = self._row_start_unix(row)
             if eu is None:
                 continue
@@ -231,6 +308,33 @@ class AnnotationService:
             items.append((float(eu), iloc, int(frame), row))
         items.sort(key=lambda item: (item[0], item[1]))
         return items
+
+    @staticmethod
+    def _row_matches_navigation_filter(
+        row: pd.Series,
+        *,
+        type_keys: set[str] | None,
+        animal_keys: set[str] | None,
+        ambiguous_keys: set[str] | None = None,
+    ) -> bool:
+        if type_keys is not None:
+            type_text = _cell_text(row.get("type")) or _cell_text(row.get("event_type"))
+            if type_text.lower() not in type_keys:
+                return False
+        if ambiguous_keys is not None:
+            if not ambiguous_keys:
+                return False
+            if not any(
+                is_true_flag(row.get(AMBIGUITY_FILTER_COLUMNS[key]))
+                for key in ambiguous_keys
+                if key in AMBIGUITY_FILTER_COLUMNS
+            ):
+                return False
+        if animal_keys is None:
+            return True
+        if not animal_keys:
+            return False
+        return bool(_role_names(row) & animal_keys)
 
     @staticmethod
     def _event_index_at_or_before(
@@ -253,9 +357,18 @@ class AnnotationService:
         max_frame_index: int | None = None,
         *,
         current_iloc: int | None = None,
+        type_keys: set[str] | None = None,
+        animal_keys: set[str] | None = None,
+        ambiguous_keys: set[str] | None = None,
     ) -> tuple[int | None, dict | None, int | None]:
         """Jump target: next event by start time after the current frame timestamp."""
-        items = self._sorted_event_starts(video_timestamps, max_frame_index=max_frame_index)
+        items = self._sorted_event_starts(
+            video_timestamps,
+            max_frame_index=max_frame_index,
+            type_keys=type_keys,
+            animal_keys=animal_keys,
+            ambiguous_keys=ambiguous_keys,
+        )
         if not items:
             return None, None, None
 
@@ -266,7 +379,6 @@ class AnnotationService:
                         return None, None, None
                     _eu, next_iloc, frame, row = items[i + 1]
                     return frame, row.to_dict(), next_iloc
-            return None, None, None
 
         cur_u = self._unix_at_frame(current_frame, video_timestamps, max_frame_index)
         if cur_u is None:
@@ -285,9 +397,18 @@ class AnnotationService:
         max_frame_index: int | None = None,
         *,
         current_iloc: int | None = None,
+        type_keys: set[str] | None = None,
+        animal_keys: set[str] | None = None,
+        ambiguous_keys: set[str] | None = None,
     ) -> tuple[int | None, dict | None, int | None]:
         """Jump target: previous event by start time before the current frame timestamp."""
-        items = self._sorted_event_starts(video_timestamps, max_frame_index=max_frame_index)
+        items = self._sorted_event_starts(
+            video_timestamps,
+            max_frame_index=max_frame_index,
+            type_keys=type_keys,
+            animal_keys=animal_keys,
+            ambiguous_keys=ambiguous_keys,
+        )
         if not items:
             return None, None, None
 
@@ -298,7 +419,6 @@ class AnnotationService:
                         return None, None, None
                     _eu, prev_iloc, frame, row = items[i - 1]
                     return frame, row.to_dict(), prev_iloc
-            return None, None, None
 
         cur_u = self._unix_at_frame(current_frame, video_timestamps, max_frame_index)
         if cur_u is None:
@@ -330,6 +450,26 @@ class AnnotationService:
             current_frame, video_timestamps, max_frame_index=max_frame_index
         )
         return f
+
+    def navigable_event_count(
+        self,
+        video_timestamps: list[float] | None = None,
+        max_frame_index: int | None = None,
+        *,
+        type_keys: set[str] | None = None,
+        animal_keys: set[str] | None = None,
+        ambiguous_keys: set[str] | None = None,
+    ) -> int:
+        """How many events previous/next can visit with the current filters."""
+        return len(
+            self._sorted_event_starts(
+                video_timestamps,
+                max_frame_index=max_frame_index,
+                type_keys=type_keys,
+                animal_keys=animal_keys,
+                ambiguous_keys=ambiguous_keys,
+            )
+        )
 
     def find_event_by_start_frame(
         self,

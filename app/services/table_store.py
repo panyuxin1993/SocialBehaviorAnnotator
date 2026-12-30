@@ -5,7 +5,18 @@ from pathlib import Path
 
 import pandas as pd
 
-from app.models.schema import ANNOTATION_COLUMNS, AnnotationSchema, METADATA_COLUMNS, ROLE_COLUMNS
+from app.models.schema import (
+    AMBIGUOUS_EVENT_TYPE_COLUMN,
+    AMBIGUOUS_INITIATION_COLUMN,
+    AMBIGUOUS_OUTCOME_COLUMN,
+    ANNOTATION_COLUMNS,
+    AnnotationSchema,
+    METADATA_COLUMNS,
+    ROLE_COLUMNS,
+    ambiguity_cells,
+    is_true_flag,
+    role_cell_assigned,
+)
 from app.services.annotation_datetime import format_annotation_date, format_annotation_time
 
 _DATE_SHEET_RE = re.compile(r"^\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:\s|$)")
@@ -243,7 +254,8 @@ class TableStore:
                 df[col] = None
         df = df[ANNOTATION_COLUMNS]
         df = self._coerce_datetime_columns(df)
-        return self._coerce_text_columns(df)
+        df = self._coerce_text_columns(df)
+        return self._apply_ambiguity_defaults(df)
 
     @staticmethod
     def _annotation_cell_to_str(value: object) -> str:
@@ -262,6 +274,30 @@ class TableStore:
         if text.lower() in {"nan", "nat", "none"}:
             return ""
         return text
+
+    def _apply_ambiguity_defaults(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Fill ambiguity columns for rows saved before those checkboxes existed."""
+        if frame.empty:
+            return frame
+        df = frame.copy()
+        event_type: list[str] = []
+        initiation: list[str] = []
+        outcome: list[str] = []
+        for _, row in df.iterrows():
+            event_type_flag, initiation_flag, outcome_flag = ambiguity_cells(
+                event_type_ambiguous=is_true_flag(row.get(AMBIGUOUS_EVENT_TYPE_COLUMN)),
+                initiation_ambiguous=is_true_flag(row.get(AMBIGUOUS_INITIATION_COLUMN)),
+                outcome_ambiguous=is_true_flag(row.get(AMBIGUOUS_OUTCOME_COLUMN)),
+                winner_or_loser_assigned=role_cell_assigned(row.get("winner"))
+                or role_cell_assigned(row.get("loser")),
+            )
+            event_type.append(event_type_flag)
+            initiation.append(initiation_flag)
+            outcome.append(outcome_flag)
+        df[AMBIGUOUS_EVENT_TYPE_COLUMN] = event_type
+        df[AMBIGUOUS_INITIATION_COLUMN] = initiation
+        df[AMBIGUOUS_OUTCOME_COLUMN] = outcome
+        return df
 
     def _coerce_text_columns(self, frame: pd.DataFrame) -> pd.DataFrame:
         """CSV/Excel often infer float64 for all-empty role columns; keep everything as text."""

@@ -174,6 +174,8 @@ class MainWindow(QMainWindow):
 
         self.navigator_panel.next_event_requested.connect(self._jump_to_next_event)
         self.navigator_panel.previous_event_requested.connect(self._jump_to_previous_event)
+        self.navigator_panel.navigation_filter_changed.connect(self._update_navigation_match_count)
+        self._sync_navigation_filters()
         self.control_panel.bind_set_time_actions()
         self.control_panel.kinematics_refresh_requested.connect(self.control_panel.refresh_kinematics)
         self.navigator_panel.ethogram.events_changed.connect(self._sync_ephys_events)
@@ -430,6 +432,7 @@ class MainWindow(QMainWindow):
             )
             self.navigator_panel.set_playback_fps(self.video_service.fps)
             self.navigator_panel.pause_playback()
+            self._sync_navigation_filters()
             self._seek_to_frame(0)
             self.statusBar().showMessage("Project loaded.", 4000)
             video_frames = int(self.video_service.total_frames)
@@ -881,35 +884,73 @@ class MainWindow(QMainWindow):
             return None
         return max(0, tf - 1)
 
+    def _sync_navigation_filters(self) -> None:
+        self.navigator_panel.set_navigation_filters(
+            self.annotation_service.animal_names,
+            self.control_panel.event_type_specs(),
+            self._annotation_table_types(),
+        )
+        self._update_navigation_match_count()
+
+    def _update_navigation_match_count(self) -> None:
+        if not self.timestamp_service.timestamps:
+            self.navigator_panel.set_navigation_match_count(None)
+            return
+        type_keys, animal_keys, ambiguous_keys = self.navigator_panel.navigation_filters()
+        count = self.annotation_service.navigable_event_count(
+            self.timestamp_service.timestamps,
+            max_frame_index=self._max_video_frame_index(),
+            type_keys=type_keys,
+            animal_keys=animal_keys,
+            ambiguous_keys=ambiguous_keys,
+        )
+        self.navigator_panel.set_navigation_match_count(count)
+
     def _jump_to_next_event(self) -> None:
         max_idx = self._max_video_frame_index()
         if max_idx is None:
             return
+        type_keys, animal_keys, ambiguous_keys = self.navigator_panel.navigation_filters()
         frame_index, event, iloc = self.annotation_service.next_event_from_current_time(
             self.video_service.current_frame_index,
             self.timestamp_service.timestamps,
             max_frame_index=max_idx,
             current_iloc=self.control_panel._editing_iloc,
+            type_keys=type_keys,
+            animal_keys=animal_keys,
+            ambiguous_keys=ambiguous_keys,
         )
-        if frame_index is not None:
-            self._seek_to_frame(frame_index)
-            if event is not None and iloc is not None:
-                self.control_panel.populate_from_event(event, iloc=iloc, seek_frame=frame_index)
+        if frame_index is None:
+            self.statusBar().showMessage(
+                "No later event matches the current filters.", 4000
+            )
+            return
+        self._seek_to_frame(frame_index)
+        if event is not None and iloc is not None:
+            self.control_panel.populate_from_event(event, iloc=iloc, seek_frame=frame_index)
 
     def _jump_to_previous_event(self) -> None:
         max_idx = self._max_video_frame_index()
         if max_idx is None:
             return
+        type_keys, animal_keys, ambiguous_keys = self.navigator_panel.navigation_filters()
         frame_index, event, iloc = self.annotation_service.previous_event_from_current_time(
             self.video_service.current_frame_index,
             self.timestamp_service.timestamps,
             max_frame_index=max_idx,
             current_iloc=self.control_panel._editing_iloc,
+            type_keys=type_keys,
+            animal_keys=animal_keys,
+            ambiguous_keys=ambiguous_keys,
         )
-        if frame_index is not None:
-            self._seek_to_frame(frame_index)
-            if event is not None and iloc is not None:
-                self.control_panel.populate_from_event(event, iloc=iloc, seek_frame=frame_index)
+        if frame_index is None:
+            self.statusBar().showMessage(
+                "No earlier event matches the current filters.", 4000
+            )
+            return
+        self._seek_to_frame(frame_index)
+        if event is not None and iloc is not None:
+            self.control_panel.populate_from_event(event, iloc=iloc, seek_frame=frame_index)
 
     def _on_submit_event(self, event) -> None:
         try:
@@ -939,6 +980,7 @@ class MainWindow(QMainWindow):
             type_legend_labels=self.control_panel.event_type_legend_label_map(),
             environmental_types=self.control_panel.environmental_type_keys(),
         )
+        self._sync_navigation_filters()
         if event.editing_iloc is not None:
             iloc = event.editing_iloc
             row_dict = self.annotation_service.annotations.iloc[iloc].to_dict()
@@ -973,6 +1015,7 @@ class MainWindow(QMainWindow):
             type_legend_labels=self.control_panel.event_type_legend_label_map(),
             environmental_types=self.control_panel.environmental_type_keys(),
         )
+        self._sync_navigation_filters()
         self.control_panel.btn_mode_create.setChecked(True)
         self.control_panel.reset_new_event_form()
         QMessageBox.information(self, "Deleted", f"Event {eid} deleted.")
@@ -1205,6 +1248,7 @@ class MainWindow(QMainWindow):
             type_legend_labels=self.control_panel.event_type_legend_label_map(),
             environmental_types=self.control_panel.environmental_type_keys(),
         )
+        self._sync_navigation_filters()
 
     def _save_annotations(self, *, allow_empty: bool = False) -> None:
         try:
@@ -1837,6 +1881,7 @@ class MainWindow(QMainWindow):
             type_legend_labels=self.control_panel.event_type_legend_label_map(),
             environmental_types=self.control_panel.environmental_type_keys(),
         )
+        self._sync_navigation_filters()
 
     def _edit_animals(self) -> None:
         """Open a dialog to edit the list of animals used in the project."""
@@ -1867,6 +1912,7 @@ class MainWindow(QMainWindow):
                 self._tracking_poses_for_frame(self.video_service.current_frame_index)
             )
             self._sync_tracking_to_control_panel()
+        self._sync_navigation_filters()
         if self.annotation_service.table_path is not None:
             self._persist_id_images_dir_for_table(
                 self.annotation_service.table_path,
