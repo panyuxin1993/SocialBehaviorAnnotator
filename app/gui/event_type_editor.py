@@ -15,7 +15,13 @@ from PySide6.QtWidgets import (
 )
 
 from app.color_utils import fallback_event_type_hex, parse_event_color_hex
-from app.config_loader import EventTypeSpec, example_event_types_csv_path, parse_event_types_csv, repo_config_dir
+from app.config_loader import (
+    EventTypeSpec,
+    default_event_types_csv_path,
+    example_event_types_csv_path,
+    parse_event_types_csv,
+    repo_config_dir,
+)
 
 
 class EventTypeEditor(QDialog):
@@ -142,9 +148,9 @@ class EventTypeEditor(QDialog):
             self.table.setItem(row, 3, env_item)
 
     def _load_shipped_defaults(self) -> None:
-        path = example_event_types_csv_path()
+        path = default_event_types_csv_path()
         if not path.is_file():
-            path = repo_config_dir() / "event_types.csv"
+            path = example_event_types_csv_path()
         if not path.is_file():
             return
         try:

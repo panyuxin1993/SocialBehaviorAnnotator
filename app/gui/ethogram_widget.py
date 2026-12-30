@@ -283,7 +283,7 @@ class EthogramWidget(QWidget):
                 label = self._type_legend_labels.get(key, t)
                 pairs.append((label, self._color_hex(c)))
         if not pairs:
-            for t in ("fight", "chase", "push", "defend", "rob", "other"):
+            for t in ("fight", "chase", "head-butt", "defense", "rob food", "other"):
                 c = self._color_for_event_type(t)
                 pairs.append((t, self._color_hex(c)))
         self.legend_items_changed.emit(pairs)

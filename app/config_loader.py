@@ -13,17 +13,35 @@ CONFIG_DIR = _REPO_ROOT / "config"
 EventTypeSpec = tuple[str, str, str, bool]
 
 _BUILTIN_EVENT_TYPE_SPECS: list[EventTypeSpec] = [
-    ("F", "fight", "#D32F2F", False),
-    ("C", "chase", "#E65100", False),
-    ("P", "push", "#FF6F00", False),
-    ("D", "defend", "#FFB300", False),
-    ("R", "rob", "#0288D1", False),
+    ("F", "fight", "#CC79A7", False),
+    ("C", "chase", "#D32F2F", False),
+    ("HB", "head-butt", "#FF6F00", False),
+    ("PS", "paw push", "#E65100", False),
+    ("SD", "sidle", "#FF6F00", False),
+    ("D", "defense", "#FFB300", False),
+    ("CO", "confrontation", "#999933", False),
+    ("PF", "playful fight", "#E010FF", False),
+    ("PN", "pinning", "#890089", False),
+    ("R", "rob food", "#0288D1", False),
+    ("RW", "Rob wood block", "#0288D1", False),
+    ("SN", "sniff", "#775A00", False),
+    ("EC", "encounter", "#101010", False),
+    ("HD", "huddle", "#009930", False),
+    ("G", "allogrooming", "#006400", False),
+    ("S", "share", "#80BA90", False),
+    ("H", "harvest food", "#020093", False),
+    ("FM", "food_move", "#02CFD1", False),
+    ("I", "introduce", "#666200", True),
+    ("UD", "unlock_door", "#666200", True),
+    ("FD", "food_delivery", "#6662FF", True),
+    ("P", "legacy playful fight", "#000000", False),
+    ("PO", "legacy policing", "#000000", False),
 ]
 
 # Extra lookup keys for ethogram fallbacks (synonyms not listed as separate CSV rows).
 _TYPE_COLOR_ALIASES: dict[str, str] = {
-    "fight": "#D32F2F",
-    "chase": "#E65100",
+    "fight": "#CC79A7",
+    "chase": "#D32F2F",
     "other": "#78909C",
 }
 
